@@ -73,6 +73,20 @@ def _extract_pdf(content):
   return "\n".join(parts)
 
 
+def _strip_sec_envelope(html):
+  """The web page inside an SEC archive file.
+
+  Exhibits such as an 8-K's press release (EX-99.1) are stored with an SGML
+  envelope (``<DOCUMENT><TYPE>EX-99.1 ... <TEXT>``) ahead of ``<html>``, and
+  trafilatura finds no text in the whole; from ``<html`` on it reads normally.
+  """
+  if html.lstrip()[:10].upper() == "<DOCUMENT>":
+    start = html.lower().find("<html")
+    if start > 0:
+      return html[start:]
+  return html
+
+
 def _headers_for(url):
   """Request headers for ``url``: the declared agent for sec.gov, else the browser's."""
   host = (urlsplit(url).hostname or "").lower()
@@ -99,7 +113,7 @@ async def _fetch_once(url, timeout):
     if "pdf" in ctype or url.lower().endswith(".pdf"):
       text = await _parse(_extract_pdf, resp.content)
     else:
-      text = await _parse(trafilatura.extract, resp.text)
+      text = await _parse(trafilatura.extract, _strip_sec_envelope(resp.text))
     text = (text or "").strip()
     if not text:
       return FetchedPage(
