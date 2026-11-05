@@ -7,16 +7,19 @@ as traded; the technicals run on `adj_close`, so a dividend's price drop isn't
 read as a loss. Derived measures are named canon only — SMA(20/50/200),
 golden/death cross, realized volatility (per-bar stdev + annualized to the bar
 interval, factor shown). No interpretive tier labels; the model owns
-interpretation.
+interpretation. With ``start_date`` the window is those dates instead of a
+period ending today, and every bar in it is listed — the way to read a close
+on a past date.
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime
 import math
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSpec
 from financeharness.tools.data.equity.common import PROVIDER, TICKER_MAX_LEN, is_num, num, yf_call
@@ -34,12 +37,16 @@ _DESCRIPTION = (
     " bar interval), and the period high/low range. Each bar has close (the"
     " price as traded, adjusted for splits only) and adj_close (also adjusted"
     " for dividends): quote close for a price on a date, and chain"
-    " bars[*].adj_close into return-based compute tools."
+    " bars[*].adj_close into return-based compute tools. For prices on past"
+    " dates, give start_date (and end_date): every bar in that range is listed."
 )
 
 
 class EquityPricesRequest(BaseModel):
   """Input for fetching equity OHLCV history and technical measures."""
+
+  # An argument the tool doesn't take is an error the model sees, not dropped.
+  model_config = ConfigDict(extra="forbid")
 
   ticker: str = Field(
       Ellipsis,
@@ -52,6 +59,16 @@ class EquityPricesRequest(BaseModel):
   )
   interval: str = Field(
       "1d", description=f"Bar interval: one of {', '.join(_VALID_INTERVALS)}."
+  )
+  start_date: str | None = Field(
+      None,
+      description=(
+          "First date, YYYY-MM-DD. With it the window is start_date to end_date"
+          " (period is ignored) and every bar is listed."
+      ),
+  )
+  end_date: str | None = Field(
+      None, description="Last date, YYYY-MM-DD, with start_date (default today)."
   )
 
   @field_validator("period")
@@ -66,6 +83,16 @@ class EquityPricesRequest(BaseModel):
   def _vi(cls, v):
     if v not in _VALID_INTERVALS:
       raise ValueError(f"interval must be one of {_VALID_INTERVALS}")
+    return v
+
+  @field_validator("start_date", "end_date")
+  @classmethod
+  def _vd(cls, v):
+    if v is not None:
+      try:
+        datetime.date.fromisoformat(v)
+      except ValueError:
+        raise ValueError(f"'{v}' is not a YYYY-MM-DD date") from None
     return v
 
 
@@ -114,7 +141,7 @@ def _last_cross(closes):
   return last
 
 
-def _build(ticker, rows, interval):
+def _build(ticker, rows, interval, listed=None):
   closes = [r["close"] for r in rows]
   adj = [r["adj_close"] for r in rows]
   bars_per_year = _BARS_PER_YEAR.get(interval, 252)
@@ -139,9 +166,15 @@ def _build(ticker, rows, interval):
       "n_bars": len(rows),
   }
   sma = structured["sma"]
-  recent = "\n".join(
+  shown = rows if listed else rows[-_RECENT_ROWS:]
+  closes_md = "\n".join(
       f"  {r['date']}: {num(r['close'])} (adj {num(r['adj_close'])})"
-      for r in rows[-_RECENT_ROWS:]
+      for r in shown
+  )
+  heading = (
+      f"Every close {listed[0]} to {listed[1]} as traded (dividend-adjusted)"
+      if listed
+      else "Recent closes as traded (dividend-adjusted)"
   )
   cross = f" · {structured['last_cross']} cross" if structured["last_cross"] else ""
   md = (
@@ -150,8 +183,8 @@ def _build(ticker, rows, interval):
       f" {num(sma['20'])}/{num(sma['50'])}/{num(sma['200'])}{cross}\nRealized"
       f" vol: per-bar {num(per_bar, 4)}, annualized {num(annualized, 3)}"
       f" (×√{bars_per_year}) · range"
-      f" {num(structured['low'])}–{num(structured['high'])}\nRecent"
-      f" closes as traded (dividend-adjusted):\n{recent}"
+      f" {num(structured['low'])}–{num(structured['high'])}\n{heading}:\n"
+      f"{closes_md}"
   )
   return ToolResponse(
       markdown=md, structured=structured, meta={"provider": PROVIDER}
@@ -162,12 +195,29 @@ async def _handler(req):
   import yfinance as yf
 
   ticker = req.ticker.upper()
+  if req.end_date and not req.start_date:
+    raise ToolError("end_date needs a start_date")
+  listed = None
+  if req.start_date:
+    end = req.end_date or datetime.date.today().isoformat()
+    if req.start_date > end:
+      raise ToolError("start_date is later than end_date")
+    listed = (req.start_date, end)
+    # yfinance's end is exclusive; ask for the day after so end_date is in.
+    window = {
+        "start": req.start_date,
+        "end": (
+            datetime.date.fromisoformat(end) + datetime.timedelta(days=1)
+        ).isoformat(),
+    }
+  else:
+    window = {"period": req.period}
 
   def _sync():
     # auto_adjust=False keeps Close as traded and adds Adj Close; yfinance's
     # default rewrites Close with dividend-adjusted values.
     h = yf.Ticker(ticker).history(
-        period=req.period, interval=req.interval, auto_adjust=False
+        **window, interval=req.interval, auto_adjust=False
     )
     rows: list[dict[str, Any]] = []
     for idx, row in h.iterrows():
@@ -191,8 +241,10 @@ async def _handler(req):
 
   rows = await yf_call(lambda: asyncio.to_thread(_sync))
   if not rows:
-    raise ToolError(f"no price data for '{ticker}' — check the ticker / period")
-  return _build(ticker, rows, req.interval)
+    raise ToolError(
+        f"no price data for '{ticker}' — check the ticker / period / dates"
+    )
+  return _build(ticker, rows, req.interval, listed)
 
 
 SPEC = ToolSpec(
