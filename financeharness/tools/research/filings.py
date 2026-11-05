@@ -5,7 +5,8 @@ can keep surfacing another period's 10-Q, other companies' filings, or EDGAR's
 own search pages (which need JavaScript and read as empty). This tool asks the
 SEC's full-text search instead (efts.sec.gov, the backend of EDGAR full-text
 search: free, no key, filings since 2001) and returns each matching document's
-address, ready to `visit`.
+address, ready to `visit`. Companies are named by ticker (looked up in the
+SEC's own ticker list) or by CIK.
 """
 
 from __future__ import annotations
@@ -19,18 +20,23 @@ from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSp
 from financeharness.tools.research.visit_fetch import _headers_for
 
 _SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
+_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 _ARCHIVES_URL = "https://www.sec.gov/Archives/edgar/data"
 _PAGE_SIZE = 100  # efts returns 100 hits a page; `from` is the offset
 _FIRST_DATE = "2001-01-01"  # full-text search covers filings from 2001
 _TIMEOUT_S = 30.0
 _RETRY_STATUS = frozenset({403, 408, 425, 429, 500, 502, 503, 504})
+_TICKER_CIKS: dict[str, str] = {}  # ticker -> CIK, public and unchanging within a run
 
 _DESCRIPTION = (
     "Search SEC EDGAR filings (10-K, 10-Q, 8-K, DEF 14A, S-1, ...) by text, form"
-    " type, company CIK, and filing date, through the SEC's full-text search"
+    " type, company (ticker or CIK), and filing date, through the SEC's full-text search"
     " (filings since 2001). Returns each matching document — company, form,"
     " filing date, period, main document or exhibit — with its URL; `visit` the"
-    " URL to read it. Use it to find a specific filing."
+    " URL to read it. Use it to find a specific filing. Without a query only"
+    " each filing's main document is listed; add words the document contains"
+    " (e.g. 'Adjusted EBITDA') to reach exhibits such as an 8-K's press release"
+    " (EX-99.1)."
 )
 _VISIT_NUDGE = "`visit` a document's URL to read it."
 
@@ -43,18 +49,25 @@ class SecFilingSearchRequest(BaseModel):
       description=(
           "Words the filing contains, e.g. a company name or a \"quoted"
           " phrase\"; supports OR, NOT and * wildcards, terms joined by AND."
-          " Optional when ciks is given."
+          " Optional when tickers or ciks are given."
       ),
   )
   form_types: list[str] | None = Field(
       None,
       description="Form types to keep, e.g. ['10-K'] or ['10-Q', '8-K']. Default: all.",
   )
+  tickers: list[str] | None = Field(
+      None,
+      description=(
+          "Companies to keep, by stock ticker, e.g. ['AAPL']. Current SEC"
+          " registrants only; for a delisted company, put its name in query."
+      ),
+  )
   ciks: list[str] | None = Field(
       None,
       description=(
-          "Company CIK numbers to keep, leading zeros optional, e.g. ['1535527']."
-          " Default: all companies."
+          "Companies to keep, by SEC CIK number, if known (leading zeros"
+          " optional). Tickers are easier. Default: all companies."
       ),
   )
   start_date: str | None = Field(
@@ -65,7 +78,7 @@ class SecFilingSearchRequest(BaseModel):
       1, ge=1, description="Page of results, 100 documents a page (default 1)."
   )
 
-  @field_validator("form_types", "ciks", mode="before")
+  @field_validator("form_types", "tickers", "ciks", mode="before")
   @classmethod
   def _wrap_single(cls, v):
     # A lone string or number is a common model shape for a list field.
@@ -81,20 +94,43 @@ def _date(name, value):
     raise ToolError(f"{name} '{value}' is not a YYYY-MM-DD date") from None
 
 
-def _params(req):
-  """The efts query string for ``req``."""
-  if not (req.query and req.query.strip()) and not req.ciks:
-    raise ToolError("give a query (e.g. the company name) or ciks")
+async def _ticker_ciks(tickers):
+  """CIKs for ``tickers`` from the SEC's ticker list; an unknown ticker is a tool error."""
+  if not _TICKER_CIKS:  # the SEC's list, fetched once per process
+    data = await _get_json(_TICKERS_URL, None)
+    _TICKER_CIKS.update({str(r["ticker"]).upper(): str(r["cik_str"]) for r in data.values()})
+  by_ticker = _TICKER_CIKS
+  ciks, unknown = [], []
+  for t in tickers:
+    # "NYSE: KHC" and "BRK.B" are common shapes for "KHC" and "BRK-B".
+    key = t.split(":")[-1].strip().upper().replace(".", "-")
+    if key in by_ticker:
+      ciks.append(by_ticker[key])
+    else:
+      unknown.append(t)
+  if unknown:
+    raise ToolError(
+        f"not in the SEC's list of current tickers: {unknown} — for a delisted"
+        " or renamed company, put its name in query instead"
+    )
+  return ciks
+
+
+def _params(req, ticker_ciks=()):
+  """The efts query string for ``req``, with the CIKs its tickers resolved to."""
+  if not (req.query and req.query.strip()) and not req.ciks and not ticker_ciks:
+    raise ToolError("give a query (e.g. the company name), tickers, or ciks")
   params = {"from": str((req.page - 1) * _PAGE_SIZE)}
   if req.query and req.query.strip():
     params["q"] = req.query.strip()
   if req.form_types:
     params["forms"] = ",".join(f.strip().upper() for f in req.form_types)
-  if req.ciks:
-    ciks = [c.strip().upper().removeprefix("CIK") for c in req.ciks]
+  if req.ciks or ticker_ciks:
+    ciks = [c.strip().upper().removeprefix("CIK") for c in req.ciks or []]
     if not all(c.isdigit() for c in ciks):
       raise ToolError(f"ciks must be numbers, got {req.ciks}")
-    params["ciks"] = ",".join(c.zfill(10) for c in ciks)
+    ciks = list(dict.fromkeys(c.zfill(10) for c in [*ciks, *ticker_ciks]))
+    params["ciks"] = ",".join(ciks)
   if req.start_date or req.end_date:
     params["dateRange"] = "custom"
     params["startdt"] = _date("start_date", req.start_date or _FIRST_DATE)
@@ -151,18 +187,17 @@ def _render(docs, total, exact, offset):
   return "\n".join(lines)
 
 
-async def _search(params):
+async def _get_json(url, params):
+  """GET ``url`` from sec.gov with the declared agent, retrying transient failures."""
   import httpx
 
   async def attempt():
-    async with httpx.AsyncClient(
-        timeout=_TIMEOUT_S, headers=_headers_for(_SEARCH_URL)
-    ) as client:
-      resp = await client.get(_SEARCH_URL, params=params)
+    async with httpx.AsyncClient(timeout=_TIMEOUT_S, headers=_headers_for(url)) as client:
+      resp = await client.get(url, params=params)
     if resp.status_code in _RETRY_STATUS:
-      raise RetryableError(f"SEC full-text search answered HTTP {resp.status_code}")
+      raise RetryableError(f"sec.gov answered HTTP {resp.status_code}")
     if resp.status_code != 200:
-      raise ToolError(f"SEC full-text search answered HTTP {resp.status_code}")
+      raise ToolError(f"sec.gov answered HTTP {resp.status_code}")
     return resp.json()
 
   try:
@@ -171,13 +206,14 @@ async def _search(params):
     raise
   except Exception as exc:  # noqa: BLE001 — any transport failure becomes a tool error
     raise ToolError(
-        f"SEC full-text search is unavailable ({type(exc).__name__}: {exc})"
+        f"SEC filing search is unavailable ({type(exc).__name__}: {exc})"
     ) from None
 
 
 async def _handler(req):
-  params = _params(req)
-  hits = (await _search(params)).get("hits") or {}
+  ticker_ciks = await _ticker_ciks(req.tickers) if req.tickers else []
+  params = _params(req, ticker_ciks)
+  hits = (await _get_json(_SEARCH_URL, params)).get("hits") or {}
   total = (hits.get("total") or {}).get("value", 0)
   exact = (hits.get("total") or {}).get("relation", "eq") == "eq"
   # Main documents first (a search for a company's 10-K also matches its
@@ -190,8 +226,7 @@ async def _handler(req):
   if not docs:
     raise ToolError(
         f"No SEC filings match{' on this page' if offset else ''} — loosen the"
-        " query, form types, or dates (the company name or its CIK is often"
-        " enough)."
+        " query, form types, or dates (the company's ticker is often enough)."
     )
   return ToolResponse(
       markdown=_render(docs, total, exact, offset),
