@@ -1,0 +1,211 @@
+"""The `sec_filing_search` core tool — find SEC filings by text, form, company and date.
+
+Web search ranks pages, not filings: asked for a company's 10-K for one year, it
+can keep surfacing another period's 10-Q, other companies' filings, or EDGAR's
+own search pages (which need JavaScript and read as empty). This tool asks the
+SEC's full-text search instead (efts.sec.gov, the backend of EDGAR full-text
+search: free, no key, filings since 2001) and returns each matching document's
+address, ready to `visit`.
+"""
+
+from __future__ import annotations
+
+import datetime
+
+from pydantic import BaseModel, Field, field_validator
+
+from financeharness.runtime.retry import RetryableError, with_retry
+from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSpec
+from financeharness.tools.research.visit_fetch import _headers_for
+
+_SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
+_ARCHIVES_URL = "https://www.sec.gov/Archives/edgar/data"
+_PAGE_SIZE = 100  # efts returns 100 hits a page; `from` is the offset
+_FIRST_DATE = "2001-01-01"  # full-text search covers filings from 2001
+_TIMEOUT_S = 30.0
+_RETRY_STATUS = frozenset({403, 408, 425, 429, 500, 502, 503, 504})
+
+_DESCRIPTION = (
+    "Search SEC EDGAR filings (10-K, 10-Q, 8-K, DEF 14A, S-1, ...) by text, form"
+    " type, company CIK, and filing date, through the SEC's full-text search"
+    " (filings since 2001). Returns each matching document — company, form,"
+    " filing date, period, main document or exhibit — with its URL; `visit` the"
+    " URL to read it. Use it to find a specific filing."
+)
+_VISIT_NUDGE = "`visit` a document's URL to read it."
+
+
+class SecFilingSearchRequest(BaseModel):
+  """Input for an SEC full-text filing search."""
+
+  query: str | None = Field(
+      None,
+      description=(
+          "Words the filing contains, e.g. a company name or a \"quoted"
+          " phrase\"; supports OR, NOT and * wildcards, terms joined by AND."
+          " Optional when ciks is given."
+      ),
+  )
+  form_types: list[str] | None = Field(
+      None,
+      description="Form types to keep, e.g. ['10-K'] or ['10-Q', '8-K']. Default: all.",
+  )
+  ciks: list[str] | None = Field(
+      None,
+      description=(
+          "Company CIK numbers to keep, leading zeros optional, e.g. ['1535527']."
+          " Default: all companies."
+      ),
+  )
+  start_date: str | None = Field(
+      None, description="Earliest filing date, YYYY-MM-DD."
+  )
+  end_date: str | None = Field(None, description="Latest filing date, YYYY-MM-DD.")
+  page: int = Field(
+      1, ge=1, description="Page of results, 100 documents a page (default 1)."
+  )
+
+  @field_validator("form_types", "ciks", mode="before")
+  @classmethod
+  def _wrap_single(cls, v):
+    # A lone string or number is a common model shape for a list field.
+    if isinstance(v, str | int):
+      return [str(v)]
+    return [str(x) for x in v] if isinstance(v, list) else v
+
+
+def _date(name, value):
+  try:
+    return datetime.date.fromisoformat(value).isoformat()
+  except ValueError:
+    raise ToolError(f"{name} '{value}' is not a YYYY-MM-DD date") from None
+
+
+def _params(req):
+  """The efts query string for ``req``."""
+  if not (req.query and req.query.strip()) and not req.ciks:
+    raise ToolError("give a query (e.g. the company name) or ciks")
+  params = {"from": str((req.page - 1) * _PAGE_SIZE)}
+  if req.query and req.query.strip():
+    params["q"] = req.query.strip()
+  if req.form_types:
+    params["forms"] = ",".join(f.strip().upper() for f in req.form_types)
+  if req.ciks:
+    ciks = [c.strip().upper().removeprefix("CIK") for c in req.ciks]
+    if not all(c.isdigit() for c in ciks):
+      raise ToolError(f"ciks must be numbers, got {req.ciks}")
+    params["ciks"] = ",".join(c.zfill(10) for c in ciks)
+  if req.start_date or req.end_date:
+    params["dateRange"] = "custom"
+    params["startdt"] = _date("start_date", req.start_date or _FIRST_DATE)
+    params["enddt"] = _date(
+        "end_date", req.end_date or datetime.date.today().isoformat()
+    )
+    if params["startdt"] > params["enddt"]:
+      raise ToolError("start_date is later than end_date")
+  return params
+
+
+def _document(hit):
+  """One search hit as a filing document with its archive URL."""
+  src = hit.get("_source", {})
+  accession, _, filename = hit.get("_id", "").partition(":")
+  ciks = src.get("ciks") or []
+  url = None
+  if accession and filename and ciks:
+    url = f"{_ARCHIVES_URL}/{int(ciks[0])}/{accession.replace('-', '')}/{filename}"
+  form = src.get("form") or ""
+  doc_type = src.get("file_type") or ""
+  return {
+      "company": "; ".join(" ".join(n.split()) for n in src.get("display_names") or []),
+      "form": form,
+      "filed": src.get("file_date"),
+      "period": src.get("period_ending"),
+      "document": doc_type,
+      "main_document": doc_type == form,
+      "description": src.get("file_description"),
+      "items": src.get("items") or [],
+      "accession": accession,
+      "url": url,
+  }
+
+
+def _render(docs, total, exact, offset):
+  shown = f"{offset + 1}–{offset + len(docs)}"
+  more = "" if exact and offset + len(docs) >= total else " (more on the next page)"
+  lines = [
+      f"{total}{'' if exact else '+'} matching document(s); showing {shown}{more}:",
+      "",
+  ]
+  for i, d in enumerate(docs, offset + 1):
+    period = f", period {d['period']}" if d["period"] else ""
+    kind = "main document" if d["main_document"] else (d["document"] or "document")
+    if d["description"] and not d["main_document"] and d["description"] != d["document"]:
+      kind += f" ({d['description']})"
+    items = f" · items {', '.join(d['items'])}" if d["items"] else ""
+    lines.append(
+        f"{i}. {d['company']} — {d['form']} filed {d['filed']}{period} ·"
+        f" {kind}{items} — {d['url']}"
+    )
+  lines += ["", _VISIT_NUDGE]
+  return "\n".join(lines)
+
+
+async def _search(params):
+  import httpx
+
+  async def attempt():
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT_S, headers=_headers_for(_SEARCH_URL)
+    ) as client:
+      resp = await client.get(_SEARCH_URL, params=params)
+    if resp.status_code in _RETRY_STATUS:
+      raise RetryableError(f"SEC full-text search answered HTTP {resp.status_code}")
+    if resp.status_code != 200:
+      raise ToolError(f"SEC full-text search answered HTTP {resp.status_code}")
+    return resp.json()
+
+  try:
+    return await with_retry(attempt)
+  except ToolError:
+    raise
+  except Exception as exc:  # noqa: BLE001 — any transport failure becomes a tool error
+    raise ToolError(
+        f"SEC full-text search is unavailable ({type(exc).__name__}: {exc})"
+    ) from None
+
+
+async def _handler(req):
+  params = _params(req)
+  hits = (await _search(params)).get("hits") or {}
+  total = (hits.get("total") or {}).get("value", 0)
+  exact = (hits.get("total") or {}).get("relation", "eq") == "eq"
+  # Main documents first (a search for a company's 10-K also matches its
+  # exhibits, often ranked above it), otherwise in the search's order.
+  docs = sorted(
+      (_document(h) for h in hits.get("hits") or []),
+      key=lambda d: not d["main_document"],
+  )
+  offset = int(params["from"])
+  if not docs:
+    raise ToolError(
+        f"No SEC filings match{' on this page' if offset else ''} — loosen the"
+        " query, form types, or dates (the company name or its CIK is often"
+        " enough)."
+    )
+  return ToolResponse(
+      markdown=_render(docs, total, exact, offset),
+      structured={"documents": docs, "total": total, "page": req.page},
+      meta={"provider": "sec-efts", "params": params},
+  )
+
+
+SPEC = ToolSpec(
+    name="sec_filing_search",
+    display_name="research.sec_filing_search",
+    tier="core",
+    description=_DESCRIPTION,
+    request_schema=SecFilingSearchRequest,
+    handler=_handler,
+    tags=("sec", "filings", "research"),
+)
