@@ -21,7 +21,11 @@ from pydantic import BaseModel, Field, field_validator
 from financeharness.runtime.config import load_runtime_config
 from financeharness.runtime.tool_events import emit_tool_event, emit_tool_progress
 from financeharness.runtime.tool_registry import ToolResponse, ToolSpec
-from financeharness.tools.research.visit_fetch import http_fetch
+from financeharness.tools.research.visit_fetch import (
+    SEC_DOCUMENTS_HEADING,
+    filing_documents,
+    http_fetch,
+)
 from financeharness.tools.research.visit_reader import read_page
 
 __all__ = ["VisitRequest", "_coerce_urls", "build_visit_spec"]
@@ -129,6 +133,10 @@ def _render(pages):
           f"✗ could not read {p['url']} — {reason}. It's unread, so rely on "
           "another source or note the gap."
       )
+    if p.get("documents"):
+      # An 8-K's main document is a cover page; its press release is a
+      # separate file. Listed even when the reader found the cover empty.
+      lines.append(f"{SEC_DOCUMENTS_HEADING}\n{p['documents']}")
     lines.append("")
   return "\n".join(lines).strip()
 
@@ -191,6 +199,7 @@ def build_visit_spec(
             "citation_index": idx,
             "summary": reader["summary"],
             "evidence": reader.get("evidence", ""),
+            "documents": filing_documents(text),
         })
       else:
         pages.append({
@@ -200,6 +209,7 @@ def build_visit_spec(
             "summary": reader.get("summary", ""),
             "error": reader.get("error"),
             "reader_error": reader.get("reader_error"),
+            "documents": filing_documents(text),
         })
 
     cited = sum(1 for p in pages if p["accessible"])

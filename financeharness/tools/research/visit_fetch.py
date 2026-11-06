@@ -13,7 +13,7 @@ import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 
 @dataclass
@@ -88,6 +88,7 @@ def _strip_sec_envelope(html):
   return html
 
 
+SEC_DOCUMENTS_HEADING = "Documents filed with this one (visit by URL):"
 _BLOCK_TAGS = ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6")
 
 
@@ -117,12 +118,13 @@ def _join_cells(cells):
   return " | ".join(out)
 
 
-def _filing_text(html):
+def _filing_text(html, url):
   """Plain text of an SEC filing page with every table kept.
 
   trafilatura treats much of a filing's tables as boilerplate: it keeps about
   half the figures in a 10-K's tables and drops the balance sheet. Here each
-  table row becomes one line.
+  table row becomes one line. The documents filed alongside this one, such as
+  an 8-K's press release (EX-99.1), are listed with their URLs at the end.
   """
   from lxml import html as lxml_html
 
@@ -131,6 +133,17 @@ def _filing_text(html):
   # Inline XBRL's hidden header holds machine-readable tags, not page text.
   for el in root.xpath("//script | //style | //*[name()='ix:header']"):
     el.drop_tree()
+  folder = url.split("#")[0].rsplit("/", 1)[0] + "/"
+  documents: dict[str, str] = {}
+  for a in root.iter("a"):
+    href = urljoin(url, a.get("href") or "").split("#")[0]
+    href = href.replace("http://", "https://", 1)
+    name = href[len(folder):]
+    if href.startswith(folder) and name and "/" not in name and href != url:
+      row = next(a.iterancestors("tr"), None)
+      cells = [a] if row is None else [c for c in row if c.tag in ("td", "th")]
+      label = " ".join(" ".join(c.text_content() for c in cells).split())
+      documents.setdefault(href, label[:200])
   for el in root.iter(*_BLOCK_TAGS):
     el.tail = "\n" + (el.tail or "")
   for tr in list(root.iter("tr")):
@@ -144,7 +157,17 @@ def _filing_text(html):
     tr.text = _join_cells(cells)
     tr.tail = "\n" + (tr.tail or "")
   lines = (" ".join(line.split()) for line in root.text_content().split("\n"))
-  return "\n".join(line for line in lines if line)
+  text = "\n".join(line for line in lines if line)
+  if documents:
+    listed = "\n".join(f"- {label}: {href}" for href, label in documents.items())
+    text += f"\n\n{SEC_DOCUMENTS_HEADING}\n{listed}"
+  return text
+
+
+def filing_documents(text):
+  """The list of documents filed alongside a page, as `_filing_text` appends it."""
+  _, sep, listed = text.rpartition(f"\n\n{SEC_DOCUMENTS_HEADING}\n")
+  return listed if sep else ""
 
 
 def _headers_for(url):
@@ -172,7 +195,7 @@ async def _fetch_once(url, timeout):
     if "pdf" in ctype or url.lower().endswith(".pdf"):
       text = await _parse(_extract_pdf, resp.content)
     elif _is_sec(url):
-      text = await _parse(_filing_text, resp.text)
+      text = await _parse(_filing_text, resp.text, str(resp.url))
     else:
       text = await _parse(trafilatura.extract, _strip_sec_envelope(resp.text))
     text = (text or "").strip()

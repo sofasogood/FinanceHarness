@@ -36,7 +36,8 @@ _DESCRIPTION = (
     " URL to read it. Use it to find a specific filing. Without a query only"
     " each filing's main document is listed; add words the document contains"
     " (e.g. 'Adjusted EBITDA') to reach exhibits such as an 8-K's press release"
-    " (EX-99.1)."
+    " (EX-99.1). An 8-K's main document is a cover page: `visit` it to get the"
+    " URLs of the documents filed with it, its press release among them."
 )
 _VISIT_NUDGE = "`visit` a document's URL to read it."
 
