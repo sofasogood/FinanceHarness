@@ -1,10 +1,10 @@
 """The `visit` core tool — retrieve pages and extract grounded content.
 
-For each URL: fetch (HTML via trafilatura, PDF via pdfplumber), then run a
-reader-model extraction over the page text returning ``{accessible, summary,
-evidence}``. Only accessible, non-empty pages are stored and added to the
-citation index — paywalls / bot-walls / empty pages are reported but never
-cited.
+For each URL: fetch (HTML via trafilatura, an SEC filing via lxml with every
+table kept, PDF via pdfplumber), then run a reader-model extraction over the
+page text returning ``{accessible, summary, evidence}``. Only accessible,
+non-empty pages are stored and added to the citation index — paywalls /
+bot-walls / empty pages are reported but never cited.
 
 Fetch and the reader client are injectable so the tool runs offline.
 The reader runs through the same provider seam using the paired reader profile

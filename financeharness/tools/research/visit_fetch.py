@@ -10,6 +10,7 @@ import asyncio
 import concurrent.futures
 import io
 import os
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -87,10 +88,68 @@ def _strip_sec_envelope(html):
   return html
 
 
+_BLOCK_TAGS = ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6")
+
+
+def _is_sec(url):
+  host = (urlsplit(url).hostname or "").lower()
+  return host == "sec.gov" or host.endswith(".sec.gov")
+
+
+def _join_cells(cells):
+  """One table row as text: its cells joined by `` | ``.
+
+  Filings put a ``$`` and a closing ``)`` or ``%`` in cells of their own; they
+  are joined to the figure they belong to.
+  """
+  out: list[str] = []
+  sign = ""
+  for cell in cells:
+    if not cell:
+      continue
+    if cell in ("$", "€", "£"):
+      sign = cell
+    elif out and cell in (")", "%", ")%", "%)"):
+      out[-1] += cell
+    else:
+      out.append(sign + cell)
+      sign = ""
+  return " | ".join(out)
+
+
+def _filing_text(html):
+  """Plain text of an SEC filing page with every table kept.
+
+  trafilatura treats much of a filing's tables as boilerplate: it keeps about
+  half the figures in a 10-K's tables and drops the balance sheet. Here each
+  table row becomes one line.
+  """
+  from lxml import html as lxml_html
+
+  html = re.sub(r"^\s*<\?xml[^>]*\?>", "", _strip_sec_envelope(html))
+  root = lxml_html.fromstring(html)
+  # Inline XBRL's hidden header holds machine-readable tags, not page text.
+  for el in root.xpath("//script | //style | //*[name()='ix:header']"):
+    el.drop_tree()
+  for el in root.iter(*_BLOCK_TAGS):
+    el.tail = "\n" + (el.tail or "")
+  for tr in list(root.iter("tr")):
+    cells = [
+        " ".join(c.text_content().split())
+        for c in tr
+        if c.tag in ("td", "th")
+    ]
+    for c in list(tr):
+      tr.remove(c)
+    tr.text = _join_cells(cells)
+    tr.tail = "\n" + (tr.tail or "")
+  lines = (" ".join(line.split()) for line in root.text_content().split("\n"))
+  return "\n".join(line for line in lines if line)
+
+
 def _headers_for(url):
   """Request headers for ``url``: the declared agent for sec.gov, else the browser's."""
-  host = (urlsplit(url).hostname or "").lower()
-  if host == "sec.gov" or host.endswith(".sec.gov"):
+  if _is_sec(url):
     return {**_FETCH_HEADERS, "User-Agent": _SEC_USER_AGENT}
   return _FETCH_HEADERS
 
@@ -112,6 +171,8 @@ async def _fetch_once(url, timeout):
     ctype = resp.headers.get("content-type", "").lower()
     if "pdf" in ctype or url.lower().endswith(".pdf"):
       text = await _parse(_extract_pdf, resp.content)
+    elif _is_sec(url):
+      text = await _parse(_filing_text, resp.text)
     else:
       text = await _parse(trafilatura.extract, _strip_sec_envelope(resp.text))
     text = (text or "").strip()
