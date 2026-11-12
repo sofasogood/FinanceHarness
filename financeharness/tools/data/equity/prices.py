@@ -250,7 +250,7 @@ async def _handler(req):
 SPEC = ToolSpec(
     name="data_equity_prices",
     display_name="data.equity.prices",
-    tier="deferred",
+    tier="core",  # closing prices on given dates are asked for often; keep it in view
     description=_DESCRIPTION,
     request_schema=EquityPricesRequest,
     handler=_handler,

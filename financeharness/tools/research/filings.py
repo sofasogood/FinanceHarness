@@ -95,8 +95,41 @@ def _date(name, value):
     raise ToolError(f"{name} '{value}' is not a YYYY-MM-DD date") from None
 
 
+async def _historical_cik(ticker):
+  """CIK for a ticker missing from the SEC's current list (delisted or renamed),
+  from full-text search: each hit names its company with the ticker(s) it had
+  when it filed, e.g. "ELECTRONIC ARTS INC.  (EA)  (CIK 0000712515)"."""
+  import collections
+  import re
+
+  try:
+    data = await _get_json(
+        _SEARCH_URL, {"q": f'"{ticker}"', "forms": "10-K,10-Q,8-K,20-F,40-F"}
+    )
+  except ToolError:
+    return None
+  tagged, counts = collections.Counter(), collections.Counter()
+  for h in (data.get("hits") or {}).get("hits") or []:
+    for name in h.get("_source", {}).get("display_names") or []:
+      m = re.search(r"\(CIK (\d+)\)", name)
+      if not m:
+        continue
+      cik = str(int(m.group(1)))
+      counts[cik] += 1
+      tickers = re.findall(r"\(([A-Z0-9.,\- ]+)\)\s+\(CIK", name)
+      if tickers and ticker in [t.strip() for t in tickers[0].split(",")]:
+        tagged[cik] += 1
+  if tagged:
+    return tagged.most_common(1)[0][0]
+  total = sum(counts.values())
+  if total and counts.most_common(1)[0][1] / total >= 0.4:
+    return counts.most_common(1)[0][0]
+  return None
+
+
 async def _ticker_ciks(tickers):
-  """CIKs for ``tickers`` from the SEC's ticker list; an unknown ticker is a tool error."""
+  """CIKs for ``tickers`` from the SEC's ticker list, falling back to full-text
+  search for delisted or renamed tickers; an unknown ticker is a tool error."""
   if not _TICKER_CIKS:  # the SEC's list, fetched once per process
     data = await _get_json(_TICKERS_URL, None)
     _TICKER_CIKS.update({str(r["ticker"]).upper(): str(r["cik_str"]) for r in data.values()})
@@ -107,12 +140,17 @@ async def _ticker_ciks(tickers):
     key = t.split(":")[-1].strip().upper().replace(".", "-")
     if key in by_ticker:
       ciks.append(by_ticker[key])
+      continue
+    cik = await _historical_cik(key)
+    if cik:
+      by_ticker[key] = cik  # remembered for the rest of the run
+      ciks.append(cik)
     else:
       unknown.append(t)
   if unknown:
     raise ToolError(
-        f"not in the SEC's list of current tickers: {unknown} — for a delisted"
-        " or renamed company, put its name in query instead"
+        f"no SEC registrant found for ticker(s) {unknown} — for a delisted or"
+        " renamed company, put its name in query instead"
     )
   return ciks
 
@@ -211,10 +249,51 @@ async def _get_json(url, params):
     ) from None
 
 
-async def _handler(req):
-  ticker_ciks = await _ticker_ciks(req.tickers) if req.tickers else []
+_ALSO_FORMS = {"10-K": ["20-F", "40-F"], "10-K/A": ["20-F/A", "40-F/A"], "10-Q": ["6-K"]}
+_LATE_FILING_DAYS = 120  # a period's 10-K/10-Q is filed weeks to months after it ends
+
+
+def _relaxations(req):
+  """Looser versions of ``req`` to try, in order, when it finds nothing: each
+  (what changed, new request)."""
+  steps = []
+  cur = req
+  if cur.query and cur.query.strip() and (cur.tickers or cur.ciks):
+    cur = cur.model_copy(update={"query": None})
+    steps.append(("without the text query (it matched no document)", cur))
+  if cur.end_date:
+    try:
+      end = datetime.date.fromisoformat(cur.end_date) + datetime.timedelta(days=_LATE_FILING_DAYS)
+      end = min(end, datetime.date.today())
+      cur = cur.model_copy(update={"end_date": end.isoformat()})
+      steps.append((f"end date extended to {cur.end_date} (filings come after the period ends)", cur))
+    except ValueError:
+      pass
+  if cur.form_types:
+    extra = [f for ft in cur.form_types for f in _ALSO_FORMS.get(ft.strip().upper(), [])]
+    extra = [f for f in extra if f not in [x.upper() for x in cur.form_types]]
+    if extra:
+      cur = cur.model_copy(update={"form_types": [*cur.form_types, *extra]})
+      steps.append((f"also form types {extra} (a foreign filer's annual/interim reports)", cur))
+  return steps
+
+
+async def _search(req, ticker_ciks):
   params = _params(req, ticker_ciks)
   hits = (await _get_json(_SEARCH_URL, params)).get("hits") or {}
+  return params, hits
+
+
+async def _handler(req):
+  ticker_ciks = await _ticker_ciks(req.tickers) if req.tickers else []
+  params, hits = await _search(req, ticker_ciks)
+  relaxed = []
+  if not (hits.get("hits") or []) and req.page == 1:
+    for what, looser in _relaxations(req):
+      relaxed.append(what)
+      params, hits = await _search(looser, ticker_ciks)
+      if hits.get("hits"):
+        break
   total = (hits.get("total") or {}).get("value", 0)
   exact = (hits.get("total") or {}).get("relation", "eq") == "eq"
   # Main documents first (a search for a company's 10-K also matches its
@@ -226,13 +305,21 @@ async def _handler(req):
   offset = int(params["from"])
   if not docs:
     raise ToolError(
-        f"No SEC filings match{' on this page' if offset else ''} — loosen the"
-        " query, form types, or dates (the company's ticker is often enough)."
+        f"No SEC filings match{' on this page' if offset else ''}"
+        + (f" (also tried: {'; '.join(relaxed)})" if relaxed else "")
+        + " — loosen the query, form types, or dates (the company's ticker is"
+        " often enough)."
+    )
+  markdown = _render(docs, total, exact, offset)
+  if relaxed:
+    markdown = (
+        "Nothing matched the search as given, so it was relaxed: "
+        + "; ".join(relaxed) + ".\n\n" + markdown
     )
   return ToolResponse(
-      markdown=_render(docs, total, exact, offset),
+      markdown=markdown,
       structured={"documents": docs, "total": total, "page": req.page},
-      meta={"provider": "sec-efts", "params": params},
+      meta={"provider": "sec-efts", "params": params, "relaxed": relaxed},
   )
 
 
