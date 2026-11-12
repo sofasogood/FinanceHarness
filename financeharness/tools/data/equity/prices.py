@@ -240,11 +240,42 @@ async def _handler(req):
     return rows
 
   rows = await yf_call(lambda: asyncio.to_thread(_sync))
+  renamed = None
+  if not rows:
+    # A renamed or re-listed company trades under a new ticker; the price
+    # source knows only the current one. Map the old ticker to its SEC CIK
+    # and retry with the company's current ticker(s).
+    for alt in await _current_tickers(ticker):
+      ticker = alt
+      rows = await yf_call(lambda: asyncio.to_thread(_sync))
+      if rows:
+        renamed = (req.ticker.upper(), alt)
+        break
   if not rows:
     raise ToolError(
         f"no price data for '{ticker}' — check the ticker / period / dates"
     )
-  return _build(ticker, rows, req.interval, listed)
+  resp = _build(ticker, rows, req.interval, listed)
+  if renamed:
+    resp.markdown = (
+        f"No prices under {renamed[0]}; the same SEC registrant now trades as"
+        f" {renamed[1]}, shown below.\n\n" + resp.markdown
+    )
+  return resp
+
+
+async def _current_tickers(ticker):
+  """The SEC registrant's current ticker(s) for a possibly old ``ticker``."""
+  try:
+    from financeharness.tools.research.filings import (
+        _TICKER_CIKS,
+        _ticker_ciks,
+    )
+
+    cik = (await _ticker_ciks([ticker]))[0]
+  except Exception:  # noqa: BLE001 — best-effort; the caller reports no data
+    return []
+  return [t for t, c in _TICKER_CIKS.items() if c == cik and t != ticker.upper()][:3]
 
 
 SPEC = ToolSpec(
