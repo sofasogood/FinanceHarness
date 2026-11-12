@@ -4,8 +4,8 @@ Every 10-K and 10-Q carries its financial statements as XBRL facts, which the
 SEC serves per company (data.sec.gov/api/xbrl/companyfacts; free, no key).
 Third-party sites that republish these numbers often shift fiscal years onto
 calendar years, and the SEC's own ``fy`` and ``frame`` fields name the filing's
-year rather than the period a value covers (CrowdStrike's year ended Jan 31,
-2025 — its "FY2025" — is tagged fy 2024, frame CY2024). So each value here is
+year rather than the period a value covers (a year ended Jan 31, 2025 that the
+company calls "FY2025" can be tagged fy 2024, frame CY2024). So each value here is
 labeled from its own period end date and length, the way companies name their
 fiscal years, and shown exactly as filed with the filing it came from.
 """
@@ -125,7 +125,7 @@ _DESCRIPTION = (
 class ReportedFinancialsRequest(BaseModel):
   """Input for reported XBRL figures."""
 
-  ticker: str = Field(Ellipsis, description="Stock ticker, e.g. 'CRWD' (or a CIK number).")
+  ticker: str = Field(Ellipsis, description="Stock ticker, e.g. 'AAPL' (or a CIK number).")
   items: list[str] = Field(
       Ellipsis,
       description=(
@@ -158,7 +158,7 @@ def _date(s):
 def _fiscal_offset(facts):
   """end year − fiscal year for this company's annual periods, from the SEC's
   ``fy`` field on its 10-Ks; None when that is missing or inconsistent (some
-  filers' fy is erratic, e.g. CrowdStrike's)."""
+  filers' fy is erratic)."""
   import collections
 
   own: dict[str, tuple[str, int]] = {}  # accession -> (latest period end, fy)
@@ -187,9 +187,9 @@ def _fiscal_offset(facts):
     if n / sum(offsets.values()) >= 0.8 and n >= 2:
       return off, md, False
   # The fy field is erratic. Fall back on the usual convention: a year that
-  # always ends on the same date (fixed Jan 31: Walmart, CrowdStrike) is named
-  # for the year it ends in; a 52/53-week year whose end date moves (Home
-  # Depot, Target) is named for the year it starts in.
+  # always ends on the same date (e.g. a fixed Jan 31) is named for the
+  # year it ends in; a 52/53-week year whose end date moves (common among
+  # retailers) is named for the year it starts in.
   ends = collections.Counter(end[5:] for end, _ in own.values())
   top, k = ends.most_common(1)[0]
   fixed = k / sum(ends.values()) >= 0.8

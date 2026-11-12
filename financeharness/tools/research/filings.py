@@ -98,7 +98,7 @@ def _date(name, value):
 async def _historical_cik(ticker):
   """CIK for a ticker missing from the SEC's current list (delisted or renamed),
   from full-text search: each hit names its company with the ticker(s) it had
-  when it filed, e.g. "ELECTRONIC ARTS INC.  (EA)  (CIK 0000712515)"."""
+  when it filed, e.g. "TWITTER, INC.  (TWTR)  (CIK 0001418091)"."""
   import collections
   import re
 
