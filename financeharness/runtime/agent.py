@@ -26,7 +26,9 @@ from financeharness.runtime.context_budget import over_budget
 from financeharness.runtime.dispatch import dispatch_json_args
 from financeharness.runtime.prompts import (
   EMPTY_REPLY_PROMPT,
+  FINAL_ANSWER_PROMPT,
   GROUNDING_REVIEW_PROMPT,
+  THINKING_CUTOFF_PROMPT,
   PROMPT_VARIANTS,
   build_system_prompt,
 )
@@ -78,6 +80,9 @@ def _ui_tool_result(name, result):
       _UI_RESULT_BUDGET // 3
   )  # head + tail so end-of-output figures (implied/range) survive
   return md[: _UI_RESULT_BUDGET - tail].rstrip() + "\n…\n" + md[-tail:].lstrip()
+
+
+_MAX_THINKING_NUDGES = 2  # nudges after a reasoning-only cutoff, before escalating
 
 
 class Agent:
@@ -165,7 +170,7 @@ class Agent:
     cfg = self.config
     max_tokens = cfg.generation.max_tokens
     work = messages
-    transient = regen = escalations = 0
+    transient = regen = escalations = nudges = 0
 
     while True:
       if cfg.recovery.proactive_compaction and over_budget(
@@ -217,6 +222,21 @@ class Agent:
           continue
         return None  # FATAL
 
+      if (
+          response.finish_reason == "length"
+          and not (response.content or "").strip()
+          and not response.tool_calls
+          and nudges < _MAX_THINKING_NUDGES
+      ):
+        # All reasoning, no action: a bigger budget mostly buys longer
+        # deliberation. Ask for one concrete step at the same budget first.
+        nudges += 1
+        nudge = {"role": "user", "content": THINKING_CUTOFF_PROMPT}
+        if work is not messages:
+          work = work + [nudge]
+        messages.append(nudge)
+        emit("thinking_cutoff", {"nudge": nudges})
+        continue
       if response.finish_reason == "length":
         nxt = recovery.escalate_max_tokens(
             max_tokens,
@@ -231,6 +251,23 @@ class Agent:
           escalations += 1
           continue
       return response
+
+  async def _final_answer(self, messages):
+    """One no-tools turn asking for the answer from the research so far."""
+    work = messages + [{"role": "user", "content": FINAL_ANSWER_PROMPT}]
+    try:
+      response = await asyncio.wait_for(
+          self.provider.generate(
+              work, tools=None, max_tokens=self.config.generation.max_tokens
+          ),
+          self.config.limits.per_call_timeout_s,
+      )
+    except Exception:  # noqa: BLE001 — best-effort backstop
+      return ""
+    text = (response.content or "").strip()
+    if text:
+      messages.extend([work[-1], {"role": "assistant", "content": text}])
+    return text
 
   async def _redecode(
       self, messages, work
@@ -430,6 +467,15 @@ class Agent:
           prediction = reviewed
       emit("answer", {"content": prediction})
       break
+
+    if not prediction.strip() and tool_log and termination != "answer":
+      # Out of rounds, time or output budget with nothing written: one last
+      # no-tools turn for the best answer the research supports.
+      final = await self._final_answer(messages)
+      if final:
+        prediction = final
+        termination = "answer"
+        emit("answer", {"content": prediction})
 
     return self._build_result(
         question=question,
