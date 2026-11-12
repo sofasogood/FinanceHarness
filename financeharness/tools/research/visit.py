@@ -138,6 +138,11 @@ def _render(pages):
       # separate file. Listed even when the reader found the cover empty.
       lines.append(f"{SEC_DOCUMENTS_HEADING}\n{p['documents']}")
     lines.append("")
+  if any(p["accessible"] for p in pages):
+    lines.append(
+        "For an exact figure, table row or passage, call `find_in_page` with the"
+        " URL and the words to look for — it returns the page's text verbatim."
+    )
   return "\n".join(lines).strip()
 
 

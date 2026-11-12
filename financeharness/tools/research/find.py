@@ -1,0 +1,198 @@
+"""The `find_in_page` core tool — exact passages and table rows from a page.
+
+`visit` hands a page to the reader model, which returns a summary; figures in a
+summary can be rounded, merged across periods, or left out. This tool instead
+searches the page text itself for the given words and returns the matching
+lines verbatim, each with its neighbouring lines (a table row keeps the header
+rows near it), so the agent quotes the page's own numbers. No model call: it is
+fast and reads pages already fetched by `search` or `visit` from the cache.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+
+from pydantic import BaseModel, Field, field_validator
+
+from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSpec
+from financeharness.tools.research.visit_fetch import http_fetch
+
+_MAX_PASSAGES = 8
+_CONTEXT_LINES = 2
+_MAX_LINE_CHARS = 600
+_MAX_OUTPUT_CHARS = 9000
+_STOPWORDS = frozenset(
+    "a an and are as at be by for from has have in is it its of on or that the"
+    " this to was were what which with how much many did does do total".split()
+)
+
+_DESCRIPTION = (
+    "Search the text of a web page or SEC filing for words or phrases and return"
+    " the matching passages and table rows VERBATIM (with surrounding lines and"
+    " the page's own numbers), instead of a summary. Use it to pull an exact"
+    " figure, table row, or disclosure from a long document — e.g. url=<10-K URL>,"
+    " terms=['total revenue', 'subscription revenue']. Several terms are searched"
+    " at once; a passage matching more of them ranks higher. The page is added to"
+    " the bibliography; cite it as [N]."
+)
+
+
+class FindInPageRequest(BaseModel):
+  """Input for an exact in-document search."""
+
+  url: str = Field(Ellipsis, description="The page or filing URL to search.")
+  terms: list[str] = Field(
+      Ellipsis,
+      description=(
+          "Words or short phrases to find, e.g. ['net revenue retention',"
+          " 'remaining performance obligations']."
+      ),
+  )
+  max_passages: int | None = Field(
+      None, description=f"How many passages to return (default {_MAX_PASSAGES})."
+  )
+
+  @field_validator("terms", mode="before")
+  @classmethod
+  def _wrap_single(cls, v):
+    if isinstance(v, str):
+      parts = [p.strip() for p in re.split(r"[;,\n]", v) if p.strip()]
+      return parts or [v]
+    return v
+
+  @field_validator("url", mode="before")
+  @classmethod
+  def _first_url(cls, v):
+    if isinstance(v, list) and v:
+      return str(v[0])
+    return v
+
+
+def _words(s):
+  return [w for w in re.findall(r"[a-z0-9][a-z0-9.\-']*", s.lower()) if w not in _STOPWORDS]
+
+
+def _score_lines(lines, terms):
+  """Score each line: phrase hits weigh most, then distinct rare words."""
+  low = [ln.lower() for ln in lines]
+  phrases = [t.lower().strip() for t in terms if t.strip()]
+  words = sorted({w for t in phrases for w in _words(t)})
+  n = max(len(lines), 1)
+  pats = {w: re.compile(rf"(?<![a-z0-9]){re.escape(w)}s?(?![a-z0-9])") for w in words}
+  df = {w: sum(1 for ln in low if pats[w].search(ln)) for w in words}
+  idf = {w: math.log((n + 1) / (df[w] + 1)) + 1.0 for w in words if df[w]}
+  scores = []
+  for ln in low:
+    s = 0.0
+    for p in phrases:
+      if len(p) > 2 and p in ln:
+        s += 3.0 * (1 + p.count(" "))
+    s += sum(v for w, v in idf.items() if pats[w].search(ln))
+    if s and re.search(r"\d", ln):
+      s *= 1.15  # a line with figures is usually what is wanted
+    scores.append(s)
+  return scores
+
+
+_HEADER_RE = re.compile(
+    r"(19|20)\d\d|ended|months|quarter|fiscal|in (thousands|millions|billions)",
+    re.IGNORECASE,
+)
+
+
+def _table_header(lines, start, lookback = 40):
+  """The nearest line above ``start`` that reads like a table's column header
+
+  (periods or units), when it lies outside the passage; else None.
+  """
+  for i in range(start - 1, max(-1, start - 1 - lookback), -1):
+    ln = lines[i]
+    if _HEADER_RE.search(ln) and len(ln) < 300 and not re.search(r"\d{1,3},\d{3}", ln):
+      return i
+  return None
+
+
+def find_passages(text, terms, k = _MAX_PASSAGES):
+  """The top-``k`` passages of ``text`` for ``terms``, in page order."""
+  lines = [ln for ln in text.split("\n") if ln.strip()]
+  scores = _score_lines(lines, terms)
+  ranked = sorted(
+      (i for i, s in enumerate(scores) if s > 0), key=lambda i: -scores[i]
+  )
+  chosen: list[tuple[int, int]] = []
+  for i in ranked:
+    if len(chosen) >= k:
+      break
+    lo, hi = max(0, i - _CONTEXT_LINES), min(len(lines), i + _CONTEXT_LINES + 1)
+    if any(lo < b and a < hi for a, b in chosen):
+      # overlapping a chosen window: widen that window instead
+      for j, (a, b) in enumerate(chosen):
+        if lo < b and a < hi:
+          chosen[j] = (min(a, lo), max(b, hi))
+          break
+      continue
+    chosen.append((lo, hi))
+  out, used = [], 0
+  for a, b in sorted(chosen):
+    body = lines[a:b]
+    header = _table_header(lines, a) if any(" | " in ln for ln in body) else None
+    if header:
+      body = [f"[column header, line {header + 1}] {lines[header]}", *body]
+    block = "\n".join(
+        ln if len(ln) <= _MAX_LINE_CHARS else ln[:_MAX_LINE_CHARS] + " …"
+        for ln in body
+    )
+    if used + len(block) > _MAX_OUTPUT_CHARS and out:
+      break
+    out.append((a + 1, block))
+    used += len(block)
+  return out, len(lines)
+
+
+def build_find_spec(cache, *, fetcher = None):
+  """Build the per-run `find_in_page` tool bound to the shared page cache."""
+  fetcher = fetcher or http_fetch
+
+  async def handler(req):
+    url = req.url.strip()
+    if cache.has_content(url):
+      text = cache.get_content(url) or ""
+    else:
+      page = await fetcher(url)
+      if not page.ok:
+        raise ToolError(
+            f"could not read {url} — {page.error}. It's unread; try another source."
+        )
+      text = page.text
+      cache.set_content(url, text)
+    passages, n_lines = find_passages(text, req.terms, req.max_passages or _MAX_PASSAGES)
+    if not passages:
+      raise ToolError(
+          f"none of {req.terms} appear in {url} ({n_lines} lines). Try other"
+          " wording (the filing's own terms, singular/plural, an abbreviation),"
+          " or `visit` the page for an overview."
+      )
+    idx = cache.add_citation(url, cache.get_title(url))
+    parts = [f"Source [{idx}]: {url} — {len(passages)} passage(s) of {n_lines} lines, verbatim:"]
+    for line_no, block in passages:
+      parts.append(f"\n--- line {line_no} ---\n{block}")
+    parts.append(
+        "\nQuote figures exactly as shown; check the column headers (period,"
+        " units such as thousands or millions) before using a number."
+    )
+    return ToolResponse(
+        markdown="\n".join(parts),
+        structured={"url": url, "citation_index": idx, "passages": len(passages)},
+        meta={"passages": len(passages), "lines": n_lines},
+    )
+
+  return ToolSpec(
+      name="find_in_page",
+      display_name="find_in_page",
+      tier="core",
+      description=_DESCRIPTION,
+      request_schema=FindInPageRequest,
+      handler=handler,
+      tags=("web", "research"),
+  )
