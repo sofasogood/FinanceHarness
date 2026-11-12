@@ -20,6 +20,7 @@ from typing import Any
 
 from financeharness.providers import provider_for
 from financeharness.runtime import recovery
+from financeharness.runtime.as_of import as_of_note
 from financeharness.runtime.config import load_runtime_config
 from financeharness.runtime.context_budget import over_budget
 from financeharness.runtime.dispatch import dispatch_json_args
@@ -313,6 +314,10 @@ class Agent:
     system_prompt = self._system_prompt_override or build_system_prompt(
         registry, skill_registry=self.skill_registry, base=self._prompt_base
     )
+    if not self._system_prompt_override:
+      note = as_of_note(question)
+      if note:
+        system_prompt += "\n\n" + note
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         *(history or []),
