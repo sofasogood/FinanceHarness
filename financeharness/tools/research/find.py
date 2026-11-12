@@ -10,6 +10,7 @@ fast and reads pages already fetched by `search` or `visit` from the cache.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 
@@ -20,7 +21,7 @@ from financeharness.tools.research.visit_fetch import http_fetch
 
 _MAX_PASSAGES = 8
 _CONTEXT_LINES = 2
-_MAX_LINE_CHARS = 600
+_MAX_LINE_CHARS = 1500
 _MAX_OUTPUT_CHARS = 9000
 _STOPWORDS = frozenset(
     "a an and are as at be by for from has have in is it its of on or that the"
@@ -56,10 +57,26 @@ class FindInPageRequest(BaseModel):
   @field_validator("terms", mode="before")
   @classmethod
   def _wrap_single(cls, v):
-    if isinstance(v, str):
-      parts = [p.strip() for p in re.split(r"[;,\n]", v) if p.strip()]
-      return parts or [v]
-    return v
+    # Models send a list, a JSON-encoded list ('["EBITDA", "rent"]'), or a
+    # comma/semicolon-joined string; each list element may itself be one.
+    items = v if isinstance(v, list) else [v]
+    out: list[str] = []
+    for item in items:
+      if not isinstance(item, str):
+        out.append(str(item))
+        continue
+      s = item.strip()
+      if s.startswith("["):
+        try:
+          parsed = json.loads(s)
+          if isinstance(parsed, list):
+            out.extend(str(x).strip() for x in parsed if str(x).strip())
+            continue
+        except ValueError:
+          pass
+      parts = [p.strip().strip("[]'\"").strip() for p in re.split(r"[;,\n]", s)]
+      out.extend(p for p in parts if p)
+    return out or v
 
   @field_validator("url", mode="before")
   @classmethod
@@ -140,7 +157,8 @@ def find_passages(text, terms, k = _MAX_PASSAGES):
     if header:
       body = [f"[column header, line {header + 1}] {lines[header]}", *body]
     block = "\n".join(
-        ln if len(ln) <= _MAX_LINE_CHARS else ln[:_MAX_LINE_CHARS] + " …"
+        ln if len(ln) <= _MAX_LINE_CHARS
+        else ln[:_MAX_LINE_CHARS] + " [… line cut here; search for its later words to read the rest]"
         for ln in body
     )
     if used + len(block) > _MAX_OUTPUT_CHARS and out:
