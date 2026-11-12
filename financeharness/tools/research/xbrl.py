@@ -175,23 +175,36 @@ def _fiscal_offset(facts):
           cur = own.get(f["accn"])
           if cur is None or f["end"] > cur[0]:
             own[f["accn"]] = (f["end"], int(f["fy"]))
+  if not own:
+    return None
+  latest_end = _date(max(end for end, _ in own.values()))
+  md = (latest_end.month, latest_end.day)
   offsets = collections.Counter(
       _date(end).year - fy for end, fy in own.values() if _date(end).year - fy in (0, 1)
   )
-  if not offsets:
-    return None
-  off, n = offsets.most_common(1)[0]
-  if not (n / sum(offsets.values()) >= 0.8 and n >= 2):
-    return None
-  latest_end = _date(max(end for end, _ in own.values()))
-  return off, (latest_end.month, latest_end.day)
+  if offsets:
+    off, n = offsets.most_common(1)[0]
+    if n / sum(offsets.values()) >= 0.8 and n >= 2:
+      return off, md, False
+  # The fy field is erratic. Fall back on the usual convention: a year that
+  # always ends on the same date (fixed Jan 31: Walmart, CrowdStrike) is named
+  # for the year it ends in; a 52/53-week year whose end date moves (Home
+  # Depot, Target) is named for the year it starts in.
+  ends = collections.Counter(end[5:] for end, _ in own.values())
+  top, k = ends.most_common(1)[0]
+  fixed = k / sum(ends.values()) >= 0.8
+  if latest_end.month in (1, 2) and len(own) >= 2:
+    return (0 if fixed else 1), md, True
+  if latest_end.month not in (1, 2):
+    return 0, md, True
+  return None
 
 
 def _fiscal_year(end, offset):
   """The fiscal year the date ``end`` falls in, as the company names it, or None
   if unknown. ``offset`` is (end year − fiscal year, fiscal year end month/day)."""
   if offset is not None:
-    off, (m, d) = offset
+    off, (m, d), _inferred = offset
     # the first fiscal year end on or after ``end`` (a week's slack for 52/53-week years)
     fye = datetime.date(end.year, m, min(d, 28))
     if end > fye + datetime.timedelta(days=7):
@@ -205,7 +218,9 @@ def _fiscal_year(end, offset):
 def _fy_name(end, offset=None):
   fy = _fiscal_year(end, offset)
   if fy is not None:
-    return f"FY{fy}" + (" by the company's own naming" if offset is not None else "")
+    if offset is None:
+      return f"FY{fy}"
+    return f"FY{fy}" + (" by the usual convention" if offset[2] else " by the company's own naming")
   return f"FY{end.year} or FY{end.year - 1} by the company's own naming"
 
 
