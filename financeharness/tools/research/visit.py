@@ -116,6 +116,11 @@ def _render(pages):
       lines.append(p["summary"])
       if p.get("evidence"):
         lines.append(f"> {p['evidence']}")
+      if p.get("focused"):
+        lines.append(
+            "(Long page: the reader saw only the parts matching this goal. For"
+            " other figures on it, use `find_in_page` or visit with a new goal.)"
+        )
     elif p.get("reader_error"):
       # The reader itself failed (config/transport), not the page — surface it
       # distinctly so it isn't mistaken for a paywall (and so a misconfigured
@@ -205,6 +210,7 @@ def build_visit_spec(
             "summary": reader["summary"],
             "evidence": reader.get("evidence", ""),
             "documents": filing_documents(text),
+            "focused": reader.get("focused", False),
         })
       else:
         pages.append({

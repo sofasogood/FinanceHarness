@@ -7,6 +7,7 @@ import re
 from financeharness.providers import complete
 from financeharness.runtime.jsonutil import extract_json_obj
 from financeharness.runtime.recovery import escalate_max_tokens
+from financeharness.tools.research.page_focus import focus_page
 
 EXTRACTOR_PROMPT = """\
 You extract grounded content from a fetched webpage for a research agent. Return \
@@ -52,7 +53,8 @@ async def read_page(
     config,
 ):
   """Run the reader-model extraction over page text."""
-  snippet = text[: config.reader.max_chars]
+  view, focused = focus_page(text, goal)
+  snippet = view[: config.reader.max_chars]
   # Page first, goal after: repeat reads of the same page then share the
   # whole opening of the prompt, so the server's prefix cache can reuse it.
   user = f"Webpage content:\n\n{snippet}" + (
@@ -121,4 +123,5 @@ async def read_page(
       "accessible": bool(obj.get("accessible", True)),
       "summary": str(obj.get("summary", "")).strip(),
       "evidence": str(obj.get("evidence", "")).strip(),
+      "focused": focused,
   }
