@@ -53,9 +53,11 @@ async def read_page(
 ):
   """Run the reader-model extraction over page text."""
   snippet = text[: config.reader.max_chars]
-  user = (
-      f"Research goal: {goal}\n\n" if goal else ""
-  ) + f"Webpage content:\n\n{snippet}"
+  # Page first, goal after: repeat reads of the same page then share the
+  # whole opening of the prompt, so the server's prefix cache can reuse it.
+  user = f"Webpage content:\n\n{snippet}" + (
+      f"\n\n---\nResearch goal: {goal}" if goal else ""
+  )
   max_tokens = config.reader.max_tokens
   escalations = 0
   while True:
