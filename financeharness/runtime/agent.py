@@ -21,6 +21,11 @@ from typing import Any
 from financeharness.providers import provider_for
 from financeharness.runtime import recovery
 from financeharness.runtime.as_of import as_of_note
+from financeharness.runtime.figure_check import (
+    FIGURE_CHECK_PROMPT,
+    known_numbers,
+    unmatched_figures,
+)
 from financeharness.runtime.config import load_runtime_config
 from financeharness.runtime.context_budget import over_budget
 from financeharness.runtime.dispatch import dispatch_json_args
@@ -369,6 +374,7 @@ class Agent:
     termination = "error"
     prediction = ""
     grounding_reviewed = False
+    figure_check: dict[str, Any] = {}
 
     while True:
       if rounds >= limits.max_rounds:
@@ -452,6 +458,35 @@ class Agent:
       )
       if termination == "answer" and not prediction.strip():
         termination = "empty_answer"
+      if figure_check.get("draft") and (
+          termination != "answer" or not prediction.strip()
+      ):
+        # The reply to the figure check came back empty or cut off: the
+        # draft stands.
+        prediction, termination = figure_check["draft"], "answer"
+        figure_check["kept_draft"] = True
+      # Once per run: send back percentages/multiples the draft states that
+      # match no number the run has (question, tool results, calc results),
+      # so the model computes them with calc instead of in its head.
+      if termination == "answer" and tool_log and not figure_check:
+        known = known_numbers(
+            [question]
+            + [m.get("content") or "" for m in messages if m.get("role") == "tool"],
+            [
+                (e.get("structured") or {}).get("result")
+                for e in tool_log
+                if e.get("name") == "calc"
+            ],
+        )
+        unmatched = unmatched_figures(prediction, known)
+        figure_check = {"draft_unmatched": unmatched}
+        if unmatched:
+          figure_check["draft"] = prediction
+          messages.append({
+              "role": "user",
+              "content": FIGURE_CHECK_PROMPT.format(figures=", ".join(unmatched)),
+          })
+          continue
       # Ground only a report that did research — a no-tool answer (a meta/"what
       # can you do" question, or a pure-knowledge reply) has nothing to ground
       # against, and the review would clobber it.
@@ -486,6 +521,7 @@ class Agent:
         tool_log=tool_log,
         elapsed_s=round(time.monotonic() - t0, 3),
         grounding_reviewed=grounding_reviewed,
+        figure_check=figure_check,
         emit=emit,
     )
 
@@ -501,6 +537,7 @@ class Agent:
       elapsed_s,
       grounding_reviewed,
       emit,
+      figure_check=None,
   ):
     """The single exit point — assemble the trajectory, applying the
 
@@ -519,6 +556,7 @@ class Agent:
         "tool_log": tool_log,
         "citation_stats": citation_stats,
         "grounding_reviewed": grounding_reviewed,
+        "figure_check": figure_check or {},
         "elapsed_s": elapsed_s,
         "model": self.profile.model,
     }
