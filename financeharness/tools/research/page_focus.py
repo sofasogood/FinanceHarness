@@ -14,8 +14,8 @@ from __future__ import annotations
 import math
 import re
 
-FOCUS_MIN_CHARS = 100_000  # about 25k tokens; shorter pages are read whole
-FOCUS_BUDGET_CHARS = 80_000
+FOCUS_MIN_CHARS = 60_000  # about 15k tokens; shorter pages are read whole
+FOCUS_BUDGET_CHARS = 50_000
 _BLOCK_CHARS = 2_500
 _HEAD_CHARS = 5_000
 
