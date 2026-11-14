@@ -130,12 +130,58 @@ def _table_header(lines, start, lookback = 40):
   return None
 
 
-def find_passages(text, terms, k = _MAX_PASSAGES):
-  """The top-``k`` passages of ``text`` for ``terms``, in page order."""
-  lines = [ln for ln in text.split("\n") if ln.strip()]
+_CHUNK_CHARS = 600
+_MAX_WINDOW_LINES = 2 * _CONTEXT_LINES + 3
+_SENTENCE_END = re.compile(r"(?<=[.;!?])\s+(?=[A-Z(\"'•\-–—0-9$])")
+
+
+def _chunk(line):
+  """A long line (a paragraph flattened into one line) as sentence-sized pieces.
+
+  Lines are scored one by one, so an unsplit paragraph of many sentences
+  matches almost any set of terms and wins over the short line that holds the
+  wanted figure; it is then shown cut off. Splitting at sentence ends (or at
+  spaces, for a run-on line) keeps each piece about one statement long.
+  """
+  if len(line) <= _MAX_LINE_CHARS:
+    return [line]
+  pieces, cur = [], ""
+  for sent in _SENTENCE_END.split(line):
+    while len(sent) > _CHUNK_CHARS:
+      cut = sent.rfind(" ", 0, _CHUNK_CHARS)
+      cut = cut if cut > _CHUNK_CHARS // 2 else _CHUNK_CHARS
+      if cur:
+        pieces.append(cur)
+        cur = ""
+      pieces.append(sent[:cut].strip())
+      sent = sent[cut:].strip()
+    if cur and len(cur) + 1 + len(sent) > _CHUNK_CHARS:
+      pieces.append(cur)
+      cur = sent
+    else:
+      cur = f"{cur} {sent}".strip()
+  if cur:
+    pieces.append(cur)
+  return pieces
+
+
+def page_lines(text):
+  """The page's non-empty lines, long ones split into sentence-sized pieces."""
+  return [p for ln in text.split("\n") if ln.strip() for p in _chunk(ln.strip())]
+
+
+def find_passages(text, terms, k = _MAX_PASSAGES, skip=frozenset()):
+  """The top-``k`` passages of ``text`` for ``terms``, in page order.
+
+  Lines in ``skip`` (already shown for this page earlier in the run) are not
+  used as passage anchors again, so a repeat search surfaces the next-best
+  matches instead of the same passage.
+  """
+  lines = page_lines(text)
   scores = _score_lines(lines, terms)
   ranked = sorted(
-      (i for i, s in enumerate(scores) if s > 0), key=lambda i: -scores[i]
+      (i for i, s in enumerate(scores) if s > 0 and i not in skip),
+      key=lambda i: -scores[i],
   )
   chosen: list[tuple[int, int]] = []
   for i in ranked:
@@ -143,15 +189,20 @@ def find_passages(text, terms, k = _MAX_PASSAGES):
       break
     lo, hi = max(0, i - _CONTEXT_LINES), min(len(lines), i + _CONTEXT_LINES + 1)
     if any(lo < b and a < hi for a, b in chosen):
-      # overlapping a chosen window: widen that window instead
+      # overlapping a chosen window: widen that window instead, unless that
+      # would grow it past a few statements (a long paragraph split into
+      # pieces would otherwise merge into one block that fills the output)
       for j, (a, b) in enumerate(chosen):
         if lo < b and a < hi:
-          chosen[j] = (min(a, lo), max(b, hi))
+          if max(b, hi) - min(a, lo) <= _MAX_WINDOW_LINES:
+            chosen[j] = (min(a, lo), max(b, hi))
           break
       continue
     chosen.append((lo, hi))
+  # The output limit is applied in score order (best passages first; one that
+  # does not fit is skipped, not a stop); kept passages are shown in page order.
   out, used = [], 0
-  for a, b in sorted(chosen):
+  for a, b in chosen:
     body = lines[a:b]
     header = _table_header(lines, a) if any(" | " in ln for ln in body) else None
     if header:
@@ -162,15 +213,20 @@ def find_passages(text, terms, k = _MAX_PASSAGES):
         for ln in body
     )
     if used + len(block) > _MAX_OUTPUT_CHARS and out:
-      break
+      continue
     out.append((a + 1, block))
     used += len(block)
-  return out, len(lines)
+  return sorted(out), len(lines)
+
+
+def _n_matching(text, terms):
+  return sum(1 for s in _score_lines(page_lines(text), terms) if s > 0)
 
 
 def build_find_spec(cache, *, fetcher = None):
   """Build the per-run `find_in_page` tool bound to the shared page cache."""
   fetcher = fetcher or http_fetch
+  shown: dict[str, set[int]] = {}  # url -> line indexes already returned this run
 
   async def handler(req):
     url = req.url.strip()
@@ -184,7 +240,19 @@ def build_find_spec(cache, *, fetcher = None):
         )
       text = page.text
       cache.set_content(url, text)
-    passages, n_lines = find_passages(text, req.terms, req.max_passages or _MAX_PASSAGES)
+    seen = shown.setdefault(url, set())
+    passages, n_lines = find_passages(
+        text, req.terms, req.max_passages or _MAX_PASSAGES, skip=frozenset(seen)
+    )
+    if not passages and seen and _n_matching(text, req.terms):
+      raise ToolError(
+          f"every passage of {url} matching {req.terms} was already shown above"
+          " in this research. Use what you have, or search with different"
+          " wording (the filing's own terms for the item you need)."
+      )
+    for line_no, block in passages:
+      n = block.count("\n") + 1 - block.startswith("[column header")
+      seen.update(range(line_no - 1, line_no - 1 + n))
     if not passages:
       raise ToolError(
           f"none of {req.terms} appear in {url} ({n_lines} lines). Try other"
