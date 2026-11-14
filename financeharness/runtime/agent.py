@@ -21,6 +21,11 @@ from typing import Any
 from financeharness.providers import provider_for
 from financeharness.runtime import recovery
 from financeharness.runtime.as_of import as_of_note
+from financeharness.runtime.input_check import (
+    INPUT_CHECK_PROMPT,
+    question_qualifiers,
+    wants_check,
+)
 from financeharness.runtime.figure_check import (
     FIGURE_CHECK_PROMPT,
     known_numbers,
@@ -375,6 +380,7 @@ class Agent:
     prediction = ""
     grounding_reviewed = False
     figure_check: dict[str, Any] = {}
+    input_check: dict[str, Any] = {}
 
     while True:
       if rounds >= limits.max_rounds:
@@ -458,7 +464,16 @@ class Agent:
       )
       if termination == "answer" and not prediction.strip():
         termination = "empty_answer"
-      if figure_check.get("draft") and (
+      if input_check.get("draft") and not input_check.get("done") and (
+          termination != "answer" or not prediction.strip()
+      ):
+        # The reply to the input check came back empty or cut off: the
+        # draft stands.
+        prediction, termination = input_check["draft"], "answer"
+        input_check["kept_draft"] = True
+      if input_check.get("draft"):
+        input_check["done"] = True
+      if figure_check.get("draft") and not input_check and (
           termination != "answer" or not prediction.strip()
       ):
         # The reply to the figure check came back empty or cut off: the
@@ -487,6 +502,21 @@ class Agent:
               "content": FIGURE_CHECK_PROMPT.format(figures=", ".join(unmatched)),
           })
           continue
+      # Once per run, after the figure check: when the question qualifies its
+      # inputs (exclusions, basis, period end date, source), ask the model to
+      # show each input meets them, and to fix any that does not.
+      if termination == "answer" and tool_log and not input_check:
+        quals = question_qualifiers(question)
+        input_check = {"qualifiers": quals}
+        if wants_check(question, prediction):
+          input_check["draft"] = prediction
+          messages.append({
+              "role": "user",
+              "content": INPUT_CHECK_PROMPT.format(
+                  qualifiers="; ".join(f'"{q}"' for q in quals)
+              ),
+          })
+          continue
       # Ground only a report that did research — a no-tool answer (a meta/"what
       # can you do" question, or a pure-knowledge reply) has nothing to ground
       # against, and the review would clobber it.
@@ -502,6 +532,14 @@ class Agent:
           prediction = reviewed
       emit("answer", {"content": prediction})
       break
+
+    pending_draft = (input_check.get("draft") if not input_check.get("done") else None) or (
+        figure_check.get("draft") if not input_check else None
+    )
+    if termination != "answer" and pending_draft:
+      # Out of rounds or time while answering a check: the draft stands.
+      prediction, termination = pending_draft, "answer"
+      emit("answer", {"content": prediction})
 
     if not prediction.strip() and tool_log and termination != "answer":
       # Out of rounds, time or output budget with nothing written: one last
@@ -522,6 +560,7 @@ class Agent:
         elapsed_s=round(time.monotonic() - t0, 3),
         grounding_reviewed=grounding_reviewed,
         figure_check=figure_check,
+        input_check=input_check,
         emit=emit,
     )
 
@@ -538,6 +577,7 @@ class Agent:
       grounding_reviewed,
       emit,
       figure_check=None,
+      input_check=None,
   ):
     """The single exit point — assemble the trajectory, applying the
 
@@ -557,6 +597,7 @@ class Agent:
         "citation_stats": citation_stats,
         "grounding_reviewed": grounding_reviewed,
         "figure_check": figure_check or {},
+        "input_check": {k: v for k, v in (input_check or {}).items() if k != "draft"},
         "elapsed_s": elapsed_s,
         "model": self.profile.model,
     }
