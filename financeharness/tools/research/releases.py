@@ -31,7 +31,8 @@ _MAX_BLOCK_CHARS = 1600
 _MAX_RELEASE_CHARS = 3200
 _MAX_OUTPUT_CHARS = 18000
 _DEFAULT_SPAN_DAYS = 400
-_LATE_DAYS = 100  # a results release comes out within ~100 days of its quarter end
+_LATE_DAYS = 100
+_LATER_DAYS = 120  # look this far past end_date for the next release to point at  # a results release comes out within ~100 days of its quarter end
 
 _DESCRIPTION = (
     "Read the same items in every quarterly earnings release a company filed"
@@ -211,22 +212,24 @@ def build_releases_spec(cache, *, fetcher = None):
       raise ToolError("start_date is later than end_date")
     cik = (await filings._ticker_ciks([req.ticker]))[0].zfill(10)
     base = {"ciks": cik, "dateRange": "custom"}
+    later_end = min(end + datetime.timedelta(days=_LATER_DAYS), datetime.date.today())
     eight_ks, periodic = await asyncio.gather(
-        _hits({**base, "forms": "8-K", "startdt": start.isoformat(), "enddt": end.isoformat()}),  # noqa: E501
+        _hits({**base, "forms": "8-K", "startdt": start.isoformat(), "enddt": later_end.isoformat()}),  # noqa: E501
         _hits({
             **base, "forms": "10-K,10-Q,20-F,40-F",
             "startdt": (start - datetime.timedelta(days=500)).isoformat(),
             "enddt": (end + datetime.timedelta(days=150)).isoformat(),
         }),
     )
-    releases = {}
+    releases, later = {}, {}
     for h in eight_ks:
       s = h.get("_source", {})
       accession, _, filename = h.get("_id", "").partition(":")
       if "2.02" not in (s.get("items") or []) or (s.get("file_type") or "").upper() != (s.get("form") or "").upper():  # noqa: E501
         continue
       url = f"{filings._ARCHIVES_URL}/{int(cik)}/{accession.replace('-', '')}/{filename}"
-      releases.setdefault(accession, (s.get("file_date") or "", url))
+      filed = s.get("file_date") or ""
+      (later if filed > end.isoformat() else releases).setdefault(accession, (filed, url))
     if not releases:
       raise ToolError(
           f"no earnings release (8-K item 2.02) from {req.ticker} filed between"
@@ -247,6 +250,17 @@ def build_releases_spec(cache, *, fetcher = None):
         + (f" ({dropped} older one(s) not shown — narrow the dates)" if dropped else "")
         + "; passages verbatim:"
     ]
+    for filed, _ in sorted(later.values())[:2]:
+      try:
+        label = _quarter_label(datetime.date.fromisoformat(filed), periods)
+      except ValueError:
+        continue
+      parts.append(
+          f"Not included: the next release after {end}, filed {filed}, reports"
+          f" {label} — set end_date to {filed} or later if you need that"
+          " period's actual results (a full year's actual figures are in the"
+          " year-end release)."
+      )
     used, found, cited = 0, 0, []
     for (filed, _), url, text in zip(ordered, pr_urls, texts, strict=True):
       try:
