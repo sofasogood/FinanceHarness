@@ -110,6 +110,11 @@ guided with guided, actual with actual.
 - Guidance or results across several quarters: `earnings_releases` reads every \
 earnings release filed in a date range at once, each labelled with the fiscal \
 quarter it reports; a quarter's release comes out weeks after the quarter ends.
+- Actual versus guidance over several quarters: compare the actual with the \
+guidance given in each of those quarters (its midpoint, or the floor of an \
+"at least" guide), one row per quarter, and report the range; take the actual \
+full-year figure as the year-end release states it, not a sum you built from \
+quarters.
 - Both sides of a ratio from the same table, basis and period length; divide the \
 unrounded figures, round only the result.
 - Fiscal years are named by the year in which they end, unless the company names \
