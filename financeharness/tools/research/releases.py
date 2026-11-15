@@ -29,7 +29,8 @@ _MAX_RELEASES = 10
 _DEFAULT_PASSAGES = 3
 _MAX_BLOCK_CHARS = 1600
 _MAX_RELEASE_CHARS = 3200
-_MAX_OUTPUT_CHARS = 18000
+_MAX_OUTLOOK_CHARS = 2400
+_MAX_OUTPUT_CHARS = 22000
 _DEFAULT_SPAN_DAYS = 400
 _LATE_DAYS = 100
 _LATER_DAYS = 120  # look this far past end_date for the next release to point at  # a results release comes out within ~100 days of its quarter end
@@ -43,7 +44,9 @@ _DESCRIPTION = (
     " full-year guidance was given with each quarter's results), quarterly"
     " results series, and actual-versus-guidance comparisons, e.g."
     " ticker='XYZ', start_date='2024-10-01', end_date='2025-12-31',"
-    " terms=['outlook', 'capital expenditures', 'guidance']. A quarter's"
+    " terms=['outlook', 'capital expenditures', 'guidance']. With 'guidance'"
+    " or 'outlook' among the terms, each release's whole outlook section (every"
+    " guided item) comes first. A quarter's"
     " results — and the guidance given with them — come out weeks after the"
     " quarter ends, so set end_date after the last quarter's release."
 )
@@ -183,6 +186,57 @@ def _strip_boilerplate(text):
   return "\n".join(out)
 
 
+_BULLET = "•◦▪●‣-*–"
+_GUIDE_TERM = re.compile(r"guid|outlook|forecast|anticipat|expect|target", re.IGNORECASE)
+_OUTLOOK_HEAD = re.compile(
+    r"\b(guidance|outlook|anticipat\w*|expects?|forecast)\b", re.IGNORECASE
+)
+
+
+def _is_item(s):
+  """A guided item: a bullet, numbered or table line."""
+  return s[:1] in _BULLET or bool(re.match(r"\(?\d{1,2}[.)]\s", s)) or " | " in s
+
+
+def _outlook_sections(lines):
+  """(start, end) line ranges of a release's outlook / guidance lists: a short
+
+  heading or an intro ending in ':' ("2025 Guidance", "Fiscal 2025 Outlook",
+  "For 2025, management is anticipating the following:") followed by its
+  bullet or table items, up to the first line that is neither.
+  """
+  out, i = [], 0
+  while i < len(lines):
+    s = lines[i].strip()
+    head = (
+        _OUTLOOK_HEAD.search(s) and s[:1] not in _BULLET
+        and (len(s) <= 100 or (s.endswith(":") and len(s) <= 300))
+    )
+    if not head:
+      i += 1
+      continue
+    j, items, prose, size = i + 1, 0, 0, len(s)
+    while j < len(lines) and size < _MAX_OUTLOOK_CHARS:
+      t = lines[j].strip()
+      nxt = lines[j + 1].strip() if j + 1 < len(lines) else ""
+      if _is_item(t):
+        items += 1
+      elif t.endswith(":") or (not items and prose < 3 and len(t) > 60):
+        prose += 1  # an intro sentence ("... the ranges below:")
+      elif len(t) <= 60 and not t.endswith(".") and _is_item(nxt):
+        prose += 1  # a sub-heading over more items ("Full Year 2025")
+      else:
+        break
+      size += len(t) + 1
+      j += 1
+    if items and any(re.search(r"\d", lines[k]) for k in range(i + 1, j)):
+      out.append((i, j))
+      i = j
+    else:
+      i += 1
+  return out
+
+
 def _trim(block):
   if len(block) <= _MAX_BLOCK_CHARS:
     return block
@@ -250,13 +304,14 @@ def build_releases_spec(cache, *, fetcher = None):
         + (f" ({dropped} older one(s) not shown — narrow the dates)" if dropped else "")
         + "; passages verbatim:"
     ]
-    for filed, _ in sorted(later.values())[:2]:
+    for n, (filed, _) in enumerate(sorted(later.values())[:2]):
       try:
         label = _quarter_label(datetime.date.fromisoformat(filed), periods)
       except ValueError:
         continue
+      which = "the next release after" if n == 0 else "the one after that, also after"
       parts.append(
-          f"Not included: the next release after {end}, filed {filed}, reports"
+          f"Not included: {which} {end}, filed {filed}, reports"
           f" {label} — set end_date to {filed} or later if you need that"
           " period's actual results (a full year's actual figures are in the"
           " year-end release)."
@@ -273,12 +328,25 @@ def build_releases_spec(cache, *, fetcher = None):
         continue
       idx = cache.add_citation(url, cache.get_title(url))
       cited.append(idx)
-      passages, _ = find_passages(_strip_boilerplate(text), req.terms, req.max_passages)
-      if not passages:
+      lines = [ln for ln in _strip_boilerplate(text).split("\n") if ln.strip()]
+      outlook = []
+      if any(_GUIDE_TERM.search(t) for t in req.terms):
+        sections = _outlook_sections(lines)
+        outlook = [
+            "[outlook section, verbatim]\n" + "\n".join(lines[a:b])
+            for a, b in sections
+        ]
+        skip = {k for a, b in sections for k in range(a, b)}
+        lines = [ln for k, ln in enumerate(lines) if k not in skip]
+      passages, _ = find_passages("\n".join(lines), req.terms, req.max_passages)
+      if not passages and not outlook:
         parts.append(f"{head} · [{idx}] {url}\n(none of the terms appear in this release)")  # noqa: E501
         continue
       found += 1
       body, size = [], 0
+      for block in outlook:
+        block = block[:_MAX_OUTLOOK_CHARS]
+        body.append(f"---\n{block}")  # not counted against the passages' budget
       for _, block in passages:
         block = _trim(block)
         if size + len(block) > _MAX_RELEASE_CHARS and body:
