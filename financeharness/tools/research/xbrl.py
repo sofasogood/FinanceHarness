@@ -12,7 +12,9 @@ fiscal years, and shown exactly as filed with the filing it came from.
 
 from __future__ import annotations
 
+import ast
 import datetime
+import json
 import re
 
 from pydantic import BaseModel, Field, field_validator
@@ -52,6 +54,7 @@ _SYNONYMS = {
     "total liabilities": ["Liabilities"],
     "equity": ["StockholdersEquity",
                "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "Equity"],
+    "liabilities and equity": ["LiabilitiesAndStockholdersEquity"],
     "cash": ["CashAndCashEquivalentsAtCarryingValue",
              "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents", "CashAndCashEquivalents"],
     "debt": ["LongTermDebt", "LongTermDebtNoncurrent", "LongTermDebtCurrent", "DebtCurrent",
@@ -122,6 +125,49 @@ _DESCRIPTION = (
 )
 
 
+
+_QUOTES = "\"'\u2018\u2019\u201c\u201d`"
+
+
+def _clean_item(s):
+  """One item name without the brackets and quotes of a list written as text."""
+  return s.strip().strip("[]").strip().strip(_QUOTES).strip()
+
+
+def _split_items(text):
+  """Items sent as one string: a JSON or Python list, else names separated by
+
+  commas, semicolons or new lines (only outside quotes, so a quoted name that
+  contains a comma stays whole)."""
+  s = text.strip()
+  if s.startswith("[") and s.endswith("]"):
+    for parse in (json.loads, ast.literal_eval):
+      try:
+        parsed = parse(s)
+      except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        continue
+      if isinstance(parsed, (list, tuple)):
+        out = [_clean_item(str(x)) for x in parsed]
+        return [x for x in out if x] or [s]
+  parts, buf, quote = [], [], None
+  for ch in s:
+    if quote:
+      if ch == quote or (quote == "\u201c" and ch == "\u201d") or (quote == "\u2018" and ch == "\u2019"):
+        quote = None
+      buf.append(ch)
+    elif ch in "\"'\u201c\u2018" and not (ch == "'" and buf and buf[-1].isalnum()):
+      quote = ch
+      buf.append(ch)
+    elif ch in ",;\n":
+      parts.append("".join(buf))
+      buf = []
+    else:
+      buf.append(ch)
+  parts.append("".join(buf))
+  out = [_clean_item(p) for p in parts]
+  return [x for x in out if x] or [s]
+
+
 class ReportedFinancialsRequest(BaseModel):
   """Input for reported XBRL figures."""
 
@@ -147,7 +193,9 @@ class ReportedFinancialsRequest(BaseModel):
   @classmethod
   def _wrap(cls, v):
     if isinstance(v, str):
-      return [p.strip() for p in re.split(r"[;,\n]", v) if p.strip()] or [v]
+      return _split_items(v)
+    if isinstance(v, list):
+      return [_clean_item(str(x)) for x in v if _clean_item(str(x))]
     return v
 
 
@@ -282,12 +330,31 @@ def _words(s):
   return set(re.findall(r"[a-z0-9&]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", s).lower()))
 
 
+
+def _equity_key(item):
+  """'equity' or 'liabilities and equity' for the usual wordings of either.
+
+  Without this, 'total stockholders' equity' fell to loose label matching and
+  ranked LiabilitiesAndStockholdersEquity (or EquityMethodInvestments) first."""
+  words = re.findall(r"[a-z]+", item.lower().replace("\u2019", "'").replace("'s", "s"))
+  ws = [w for w in words if w not in ("total", "the", "of", "s", "and")]
+  if not ws or ws[-1] != "equity":
+    return None
+  rest = set(ws[:-1])
+  if "liabilities" in rest or "liability" in rest:
+    return "liabilities and equity" if rest <= {"liabilities", "liability", "stockholders",
+                                                  "shareholders"} else None
+  if rest <= {"stockholders", "shareholders", "common", "book"}:
+    return "equity"
+  return None
+
+
 def _match(item, concepts):
   """The company's concepts that best fit ``item``: exact tag, synonyms, then label words."""
   by_tag = {c[1]: c for c in concepts}
   if item in by_tag:
     return [by_tag[item]]
-  key = item.lower().strip()
+  key = _equity_key(item) or item.lower().strip()
   picked = [by_tag[t] for t in _SYNONYMS.get(key, []) if t in by_tag]
   if picked:  # a known line item: its standard tags, not loose word matches
     return picked[:_MAX_CONCEPTS_PER_TERM]
