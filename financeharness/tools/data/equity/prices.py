@@ -260,6 +260,20 @@ async def _handler(req):
       if rows:
         renamed = (req.ticker.upper(), alt)
         break
+  if not rows and not await _has_any_history(yf, req.ticker.upper()):
+    # No history at all, not just none in this window: an acquired company is
+    # delisted and loses its history. Its deal filing states the price before
+    # the announcement.
+    from financeharness.tools.data.equity.deal_price import delisted_note
+
+    note, found = await delisted_note(req.ticker.upper())
+    if not found:
+      raise ToolError(note)
+    return ToolResponse(
+        markdown=note,
+        structured={"ticker": req.ticker.upper(), "bars": [], **found},
+        meta={"provider": "sec-edgar"},
+    )
   if not rows:
     raise ToolError(
         f"no price data for '{ticker}' — check the ticker / period / dates"
@@ -271,6 +285,19 @@ async def _handler(req):
         f" {renamed[1]}, shown below.\n\n" + resp.markdown
     )
   return resp
+
+
+async def _has_any_history(yf, ticker):
+  """Whether the price source has any recent bars for ``ticker`` (a window with
+  no trading days returns none for a listed company too)."""
+
+  def _sync():
+    return not yf.Ticker(ticker).history(period="1mo", interval="1d").empty
+
+  try:
+    return await yf_call(lambda: asyncio.to_thread(_sync))
+  except Exception:  # noqa: BLE001 — unsure: treat as listed, report no data
+    return True
 
 
 async def _current_tickers(ticker):
