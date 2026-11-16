@@ -108,6 +108,24 @@ def _headline(summary):
   )
 
 
+
+_MIN_READABLE_CHARS = 1500
+_ERROR_PAGE = re.compile(
+    r"page not found|not found|error 404|404 error|oops|access denied|forbidden|captcha"
+    r"|are you a robot|unusual traffic|request rate|subscribe to (?:continue|read)"
+    r"|sign in to|log in to|enable javascript|cookies? (?:policy|consent|settings)",
+    re.I,
+)
+
+
+def _looks_readable(text):
+  """Substantive page text that does not open like an error, wall or consent page."""
+  t = text or ""
+  if len(t.strip()) < _MIN_READABLE_CHARS:
+    return False
+  return not _ERROR_PAGE.search(t[:800])
+
+
 def _render(pages):
   lines: list[str] = []
   for p in pages:
@@ -129,6 +147,13 @@ def _render(pages):
           f"⚠ reader error on {p['url']}: {p['reader_error']} — the page was "
           "fetched but the reader could not process it (a tool/config issue, "
           "not a paywall)."
+      )
+    elif p.get("readable_chars"):
+      lines.append(
+          f"✗ read {p['url']} ({p['readable_chars']:,} characters of text): the page is"
+          " readable, but the reader found nothing on it for this goal. To check for a"
+          " specific figure or phrase, call `find_in_page` with the URL and the words;"
+          " or visit it with a different goal."
       )
     else:
       reason = p.get("error") or "not accessible (paywall / bot-wall / empty)"
@@ -221,6 +246,11 @@ def build_visit_spec(
             "error": reader.get("error"),
             "reader_error": reader.get("reader_error"),
             "documents": filing_documents(text),
+            # The reader may decline a real page because nothing on it fit
+            # the goal; that must not be reported as a paywall.
+            "readable_chars": (
+                len(text) if not reader.get("reader_error") and _looks_readable(text) else 0
+            ),
         })
 
     cited = sum(1 for p in pages if p["accessible"])
