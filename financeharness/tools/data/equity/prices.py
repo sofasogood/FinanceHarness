@@ -19,7 +19,7 @@ import datetime
 import math
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSpec
 from financeharness.tools.data.equity.common import PROVIDER, TICKER_MAX_LEN, is_num, num, yf_call
@@ -70,6 +70,15 @@ class EquityPricesRequest(BaseModel):
   end_date: str | None = Field(
       None, description="Last date, YYYY-MM-DD, with start_date (default today)."
   )
+
+  @model_validator(mode="before")
+  @classmethod
+  def _drop_period_with_dates(cls, data):
+    # With start_date the window is the dates and period is ignored (as the
+    # field says), so a period given alongside them must not fail the call.
+    if isinstance(data, dict) and data.get("start_date") and "period" in data:
+      data = {k: v for k, v in data.items() if k != "period"}
+    return data
 
   @field_validator("period")
   @classmethod
