@@ -53,6 +53,10 @@ _FETCH_HEADERS = {
 _SEC_USER_AGENT = os.environ.get("FH_SEC_USER_AGENT") or "FinanceHarness research agent"
 _RETRY_STATUS = frozenset({403, 408, 425, 429, 500, 502, 503, 504})
 _FETCH_ATTEMPTS = 3
+# A missing page is an answer, not content: sites (sec.gov included) send a
+# 404 status with a full "page not found" page, which used to be read and
+# searched as if it were the requested document.
+_NOT_FOUND_STATUS = frozenset({404, 410})
 _FETCH_BACKOFF_S = 1.5
 
 
@@ -177,6 +181,20 @@ def _headers_for(url):
   return _FETCH_HEADERS
 
 
+def _not_found(url, status):
+  msg = (
+      f"HTTP {status}: nothing at this address (the page does not exist; the"
+      " link may be guessed or mistyped), so this says nothing about what the"
+      " document contains"
+  )
+  if _is_sec(url):
+    msg += (
+        ". For a filing, use the document links that sec_filing_search lists"
+        " (or the filing's index page) rather than building a file name"
+    )
+  return msg
+
+
 async def _fetch_once(url, timeout):
   """One GET -> extracted text; retryable failures carry a ``retryable:`` prefix."""
   import httpx
@@ -191,6 +209,8 @@ async def _fetch_once(url, timeout):
       return FetchedPage(
           url=url, text="", ok=False, error=f"retryable:HTTP {resp.status_code}"
       )
+    if resp.status_code in _NOT_FOUND_STATUS:
+      return FetchedPage(url=url, text="", ok=False, error=_not_found(url, resp.status_code))
     ctype = resp.headers.get("content-type", "").lower()
     if "pdf" in ctype or url.lower().endswith(".pdf"):
       text = await _parse(_extract_pdf, resp.content)
