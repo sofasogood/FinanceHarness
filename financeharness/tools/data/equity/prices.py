@@ -68,7 +68,11 @@ class EquityPricesRequest(BaseModel):
       ),
   )
   end_date: str | None = Field(
-      None, description="Last date, YYYY-MM-DD, with start_date (default today)."
+      None,
+      description=(
+          "Last date, YYYY-MM-DD (default today). Without start_date: the"
+          " period ending on this date."
+      ),
   )
 
   @model_validator(mode="before")
@@ -200,21 +204,42 @@ def _build(ticker, rows, interval, listed=None):
   )
 
 
+def _period_start(period, end_date):
+  """First date of ``period`` (one of _VALID_PERIODS) ending on ``end_date``."""
+  end = datetime.date.fromisoformat(end_date)
+  if period == "ytd":
+    return end.replace(month=1, day=1).isoformat()
+  if period == "max":
+    return "1970-01-01"
+  n, unit = int(period[:-2] if period.endswith("mo") else period[:-1]), period[-2:]
+  months = n if unit == "mo" else 12 * n
+  y, m = divmod(end.year * 12 + end.month - 1 - months, 12)
+  m += 1
+  day = min(end.day, [31, 29 if y % 4 == 0 and (y % 100 or y % 400 == 0) else 28,
+                      31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1])
+  return datetime.date(y, m, day).isoformat()
+
+
 async def _handler(req):
   import yfinance as yf
 
   ticker = req.ticker.upper()
-  if req.end_date and not req.start_date:
-    raise ToolError("end_date needs a start_date")
   listed = None
-  if req.start_date:
+  end_only = None
+  if req.end_date and not req.start_date:
+    # An end_date alone asks for the period that ends on that date (the
+    # recent closes up to it), not the period ending today.
+    end_only = _period_start(req.period, req.end_date)
+  if req.start_date or end_only:
+    start = req.start_date or end_only
     end = req.end_date or datetime.date.today().isoformat()
-    if req.start_date > end:
+    if start > end:
       raise ToolError("start_date is later than end_date")
-    listed = (req.start_date, end)
+    if req.start_date:
+      listed = (start, end)
     # yfinance's end is exclusive; ask for the day after so end_date is in.
     window = {
-        "start": req.start_date,
+        "start": start,
         "end": (
             datetime.date.fromisoformat(end) + datetime.timedelta(days=1)
         ).isoformat(),
@@ -279,6 +304,16 @@ async def _handler(req):
         f"no price data for '{ticker}' — check the ticker / period / dates"
     )
   resp = _build(ticker, rows, req.interval, listed)
+  if end_only:
+    resp.markdown = (
+        f"end_date {req.end_date} without start_date: the {req.period} ending"
+        f" {req.end_date} ({end_only} to {req.end_date}); \"current\" is the last"
+        f" close on or before {req.end_date}.\n\n" + resp.markdown
+    )
+    resp.meta = {
+        **resp.meta,
+        "clear_intent_repairs": [f"end_date without start_date read as the {req.period} ending then"],
+    }
   if renamed:
     resp.markdown = (
         f"No prices under {renamed[0]}; the same SEC registrant now trades as"

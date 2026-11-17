@@ -12,6 +12,7 @@ SEC's own ticker list) or by CIK.
 from __future__ import annotations
 
 import datetime
+import re
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -155,13 +156,23 @@ async def _ticker_ciks(tickers):
   return ciks
 
 
+def _clean_query(q):
+  """``q`` without a free-standing "&" outside quoted phrases: the full-text
+  search matches nothing for one ("Johnson & Johnson" finds no filing, "Johnson
+  Johnson" and '"Johnson & Johnson"' do), while "&" inside a word (SG&A) works."""
+  parts = re.split(r'("[^"]*")', q)
+  for i in range(0, len(parts), 2):  # even parts are outside quotes
+    parts[i] = re.sub(r"(?:(?<=\s)|^)&+(?=\s|$)", " ", parts[i])
+  return re.sub(r"[ \t]{2,}", " ", "".join(parts)).strip()
+
+
 def _params(req, ticker_ciks=()):
   """The efts query string for ``req``, with the CIKs its tickers resolved to."""
   if not (req.query and req.query.strip()) and not req.ciks and not ticker_ciks:
     raise ToolError("give a query (e.g. the company name), tickers, or ciks")
   params = {"from": str((req.page - 1) * _PAGE_SIZE)}
   if req.query and req.query.strip():
-    params["q"] = req.query.strip()
+    params["q"] = _clean_query(req.query.strip()) or req.query.strip()
   if req.form_types:
     params["forms"] = ",".join(f.strip().upper() for f in req.form_types)
   if req.ciks or ticker_ciks:
@@ -319,7 +330,16 @@ async def _handler(req):
   return ToolResponse(
       markdown=markdown,
       structured={"documents": docs, "total": total, "page": req.page},
-      meta={"provider": "sec-efts", "params": params, "relaxed": relaxed},
+      meta={
+          "provider": "sec-efts",
+          "params": params,
+          "relaxed": relaxed,
+          **(
+              {"clear_intent_repairs": ['query: free-standing "&" dropped (the search matches nothing with it)']}
+              if req.query and _clean_query(req.query.strip()) not in ("", req.query.strip())
+              else {}
+          ),
+      },
   )
 
 
