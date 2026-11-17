@@ -19,6 +19,7 @@ import re
 
 from pydantic import BaseModel, Field, field_validator
 
+from financeharness.runtime.as_of import run_question_day_dates
 from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSpec
 from financeharness.tools.research.filings import _get_json, _ticker_ciks
 
@@ -118,8 +119,8 @@ _DESCRIPTION = (
     " XBRL data in every 10-K and 10-Q): revenue, net income, operating income,"
     " cost of revenue, inventory, debt, cash, interest expense, capex, shares,"
     " EPS, and any other tagged line item. Each value is exact as filed and"
-    " labeled with the fiscal period it covers (e.g. 'fiscal year ended Jan 31,"
-    " 2025 (FY2025)') and the filing it came from. Prefer it to third-party"
+    " labeled with the period it covers, end date first (e.g. 'year ended"
+    " 2025-01-31 (company's fiscal 2025)'), and the filing it came from. Prefer it to third-party"
     " sites for a US-listed company's reported numbers. Not here: non-GAAP"
     " measures (Adjusted EBITDA) and guidance — read the filing or press release."
 )
@@ -267,23 +268,34 @@ def _fy_name(end, offset=None):
   fy = _fiscal_year(end, offset)
   if fy is not None:
     if offset is None:
-      return f"FY{fy}"
-    return f"FY{fy}" + (" by the usual convention" if offset[2] else " by the company's own naming")
-  return f"FY{end.year} or FY{end.year - 1} by the company's own naming"
+      return f"company's fiscal {fy}"
+    return f"company's fiscal {fy}" + (" by the usual convention" if offset[2] else "")
+  return f"company's fiscal {end.year} or {end.year - 1}"
+
+
+_NAMED_MARK = " ◀ period end the question names"
+
+
+def _named_ends():
+  """Period-end dates the current question names in full (day, month, year)."""
+  try:
+    return run_question_day_dates()
+  except Exception:  # noqa: BLE001 - outside a run: nothing to mark
+    return set()
 
 
 def _period_label(fact, offset=None):
   """Words for the period a fact covers, from its own dates."""
   end = _date(fact["end"])
-  when = f"{_MONTHS[end.month - 1]} {end.day}, {end.year}"
+  when = end.isoformat()
   if "start" not in fact:
     fy = _fiscal_year(end, offset)
     if offset is not None and fy is not None and _fiscal_year(end + datetime.timedelta(days=15), offset) != fy:
-      return f"as of {when} (end of FY{fy}, start of FY{fy + 1})", "instant"
+      return f"as of {when} (end of company's fiscal {fy})", "instant"
     return f"as of {when}", "instant"
   days = (end - _date(fact["start"])).days + 1
   if 350 <= days <= 380:
-    return f"fiscal year ended {when} ({_fy_name(end, offset)}; {days} days)", "annual"
+    return f"year ended {when} ({_fy_name(end, offset)}; {days} days)", "annual"
   if 80 <= days <= 100:
     return f"quarter ended {when} ({days} days)", "quarterly"
   if 170 <= days <= 190:
@@ -375,8 +387,11 @@ def _match(item, concepts):
   return (picked + [c for _s, c in scored])[:_MAX_CONCEPTS_PER_TERM]
 
 
-def _rows(units, period, start_year, end_year, offset=None):
-  """Latest-filed value per period, newest first, with any restatement noted."""
+def _rows(units, period, start_year, end_year, offset=None, named=frozenset()):
+  """Latest-filed value per period, newest first, with any restatement noted.
+
+  A period ending on a date the question names is kept whatever the year
+  filter (the company may call that year by another number)."""
   rows = []
   for unit, facts in units.items():
     by_period: dict[tuple, list] = {}
@@ -393,7 +408,7 @@ def _rows(units, period, start_year, end_year, offset=None):
       end = _date(f["end"])
       # a balance sheet's opening value is the previous year's closing one
       lo_year = start_year - 1 if (start_year and kind == "instant") else start_year
-      if not _in_years(end, lo_year, end_year, offset):
+      if end not in named and not _in_years(end, lo_year, end_year, offset):
         continue
       by_period.setdefault((f.get("start"), f["end"], unit), []).append((label, f))
     for (_s, end, unit_), group in by_period.items():
@@ -402,7 +417,11 @@ def _rows(units, period, start_year, end_year, offset=None):
       latest = group[-1][1]
       rows.append((end, label, first, latest if latest["val"] != first["val"] else None, unit_))
   rows.sort(key=lambda r: r[0], reverse=True)
-  return rows[:_MAX_PERIODS]
+  keep = rows[:_MAX_PERIODS]
+  keep += [r for r in rows[_MAX_PERIODS:] if _date(r[0]) in named]
+  return [
+      (e, lab + _NAMED_MARK if _date(e) in named else lab, f, la, u) for e, lab, f, la, u in keep
+  ]
 
 
 def _render_concept(tax, tag, label, rows, cik):
@@ -435,6 +454,7 @@ async def _handler(req):
   facts = await _company_facts(cik)
   concepts = _concepts(facts)
   offset = _fiscal_offset(facts)
+  named = frozenset(_named_ends())
   if not concepts:
     raise ToolError(f"the SEC has no XBRL financial data for {req.ticker}")
   period = req.period.lower().strip()
@@ -447,7 +467,7 @@ async def _handler(req):
     matched = _match(item, concepts)
     blocks = []
     for tax, tag, label, units in matched:
-      rows = _rows(units, period, req.start_year, req.end_year, offset)
+      rows = _rows(units, period, req.start_year, req.end_year, offset, named)
       if rows:
         blocks.append(_render_concept(tax, tag, label, rows, cik))
     if blocks:
@@ -465,8 +485,9 @@ async def _handler(req):
   if not shown:
     raise ToolError("\n".join(parts[1:]).strip())
   parts.append(
-      "\nFiscal years are named as the company names them (from its 10-Ks) where"
-      " that is consistent, else both readings are given. Each value is as first"
+      "\nEach period is named by its end date; the company's own fiscal-year"
+      " number follows (from its 10-Ks where consistent, else both readings) and"
+      " may differ from the question's name for the year ending on that date. Each value is as first"
       " reported in the filing for that period (units as filed, USD unless noted)."
   )
   return ToolResponse(

@@ -20,7 +20,7 @@ from typing import Any
 
 from financeharness.providers import provider_for
 from financeharness.runtime import recovery
-from financeharness.runtime.as_of import as_of_note
+from financeharness.runtime.as_of import as_of_note, set_run_question
 from financeharness.runtime.input_check import (
     INPUT_CHECK_PROMPT,
     question_qualifiers,
@@ -382,6 +382,7 @@ class Agent:
     system_prompt = self._system_prompt_override or build_system_prompt(
         registry, skill_registry=self.skill_registry, base=self._prompt_base
     )
+    set_run_question(question)
     if not self._system_prompt_override:
       note = as_of_note(question)
       if note:

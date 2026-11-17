@@ -12,10 +12,11 @@ say so.
 from __future__ import annotations
 
 import calendar
+import contextvars
 import datetime
 import re
 
-__all__ = ["as_of_note", "question_as_of"]
+__all__ = ["as_of_note", "question_as_of", "set_run_question", "run_question", "run_question_as_of", "question_day_dates", "run_question_day_dates"]
 
 _MONTHS = {
     m.lower(): i
@@ -109,3 +110,47 @@ def as_of_note(question, today=None):
       f" 'most recent' and 'current' as of {approx.isoformat()}, not today. Use"
       f" the specific dates and periods the question names exactly."
   )
+
+
+# The current run's question, so a tool can place its results in the
+# question's time without threading it through every handler. Set once per run
+# by the agent; each run is its own task, so runs never see each other's.
+_RUN_QUESTION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "fh_run_question", default=None
+)
+
+
+def set_run_question(question):
+  """Record the question the current run answers (called by the agent)."""
+  _RUN_QUESTION.set(question)
+
+
+def run_question():
+  """The current run's question, or None outside a run."""
+  return _RUN_QUESTION.get()
+
+
+def run_question_as_of():
+  """``question_as_of`` for the current run's question; None outside a run or
+  when the question names no date or fiscal period."""
+  question = _RUN_QUESTION.get()
+  return question_as_of(question) if question else None
+
+
+def question_day_dates(question):
+  """Every full calendar date (day, month and year) the question names, e.g.
+  a fiscal year's end date; month-only mentions are left out."""
+  found = []
+  for m, d, y in _NUMERIC.findall(question):
+    found.append(_safe(_year(y), int(m), int(d)))
+  for y, m, d in _ISO.findall(question):
+    found.append(_safe(int(y), int(m), int(d)))
+  for mo in _MONTH_DAY_YEAR.finditer(question):
+    found.append(_safe(int(mo.group(3)), _MONTHS[mo.group(1).lower()], int(mo.group(2))))
+  return {d for d in found if d and 1990 <= d.year <= 2100}
+
+
+def run_question_day_dates():
+  """``question_day_dates`` for the current run's question (empty outside a run)."""
+  question = _RUN_QUESTION.get()
+  return question_day_dates(question) if question else set()
