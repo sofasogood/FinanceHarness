@@ -96,6 +96,19 @@ def _ui_tool_result(name, result):
 _MAX_THINKING_NUDGES = 2  # nudges after a reasoning-only cutoff, before escalating
 
 
+_KEPT_DRAFT = object()
+
+
+def _abandons_draft(draft, rewrite):
+  """True when a no-tools rewrite of ``draft`` is not a report but a short
+
+  note about more work to do: under 40% of the draft's length (and under
+  500 characters) while the draft is a real report (600+ characters).
+  """
+  d, r = len((draft or "").strip()), len((rewrite or "").strip())
+  return d >= 600 and r < 500 and r < 0.4 * d
+
+
 class Agent:
   """A finance deep-research orchestrator over a model profile + tool registry."""
 
@@ -281,7 +294,7 @@ class Agent:
     return text
 
   async def _redecode(
-      self, messages, work
+      self, messages, work, draft=None
   ):
     """Re-decode ``work`` in one no-tools backbone pass and, on a non-empty
 
@@ -302,6 +315,12 @@ class Agent:
     new = response.content.strip()
     if not new:
       return None
+    if draft is not None and _abandons_draft(draft, new):
+      # A short reply that announces more work ("I need to correct ...,
+      # let me recalculate") instead of a revised report: it can't call
+      # tools here, so taking it would replace the whole report with a
+      # note. Keep the draft.
+      return _KEPT_DRAFT
     messages[:] = messages[:-1] + [{"role": "assistant", "content": new}]
     return new
 
@@ -318,7 +337,8 @@ class Agent:
     """
     emit("phase", {"label": "grounding"})
     work = messages + [{"role": "user", "content": GROUNDING_REVIEW_PROMPT}]
-    return await self._redecode(messages, work)
+    draft = messages[-1].get("content") if messages else None
+    return await self._redecode(messages, work, draft=draft)
 
   def _build_run_registry(
       self, session_state, skill_state
@@ -380,6 +400,7 @@ class Agent:
     termination = "error"
     prediction = ""
     grounding_reviewed = False
+    grounding_review_kept_draft = False
     figure_check: dict[str, Any] = {}
     input_check: dict[str, Any] = {}
     date_check: dict[str, Any] = {}
@@ -554,6 +575,9 @@ class Agent:
           and tool_log
       ):
         reviewed = await self._maybe_review_grounding(messages, emit)
+        if reviewed is _KEPT_DRAFT:
+          reviewed = None
+          grounding_review_kept_draft = True
         if reviewed is not None:
           grounding_reviewed = reviewed != prediction
           prediction = reviewed
@@ -588,6 +612,7 @@ class Agent:
         tool_log=tool_log,
         elapsed_s=round(time.monotonic() - t0, 3),
         grounding_reviewed=grounding_reviewed,
+        grounding_review_kept_draft=grounding_review_kept_draft,
         figure_check=figure_check,
         input_check=input_check,
         date_check=date_check,
@@ -606,6 +631,7 @@ class Agent:
       elapsed_s,
       grounding_reviewed,
       emit,
+      grounding_review_kept_draft=False,
       figure_check=None,
       input_check=None,
       date_check=None,
@@ -618,7 +644,12 @@ class Agent:
     if self._finalize is not None and prediction:
       prediction, citation_stats = self._finalize(prediction)
     emit("done", {"termination": termination})
+    extra = {}
+    if grounding_review_kept_draft:
+      # The review's reply only announced more work; the draft stood.
+      extra["grounding_review_kept_draft"] = True
     return {
+        **extra,
         "question": question,
         "prediction": prediction,
         "termination": termination,
