@@ -16,6 +16,7 @@ import re
 
 from pydantic import BaseModel, Field, field_validator
 
+from financeharness.runtime.as_of import run_question, run_question_as_of
 from financeharness.runtime.retry import RetryableError, with_retry
 from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSpec
 from financeharness.tools.research.visit_fetch import _headers_for
@@ -289,6 +290,75 @@ def _relaxations(req):
   return steps
 
 
+_ANNUAL_FORMS = ("10-K", "20-F", "40-F")
+_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)|'\d{2}(?!\d)")  # "2024", "'24A"
+
+
+def _newer_window(req, params):
+  """``(start, end)`` filing dates in which a newer annual report would have been
+  hidden by the model's own ``end_date``, or None when not to look.
+
+  Looks only when the search can return annual reports (no form filter, or one
+  that includes them) and the question does not tie itself to a period: "newer"
+  ends at the question's explicit calendar date if it names one, else today. A
+  question naming a year or fiscal period ("2021-2024", "FY2023") wants that
+  period's reports, so a newer one is no hint there."""
+  if req.page != 1 or not req.end_date or "enddt" not in params or "ciks" not in params:
+    return None
+  if req.form_types and not any(
+      f.strip().upper().split("/")[0] in _ANNUAL_FORMS for f in req.form_types
+  ):
+    return None
+  found = run_question_as_of()
+  if found is None:
+    if _YEAR.search(run_question() or ""):
+      return None
+    cutoff = datetime.date.today()
+  elif found[0] == "date":
+    cutoff = found[1]
+  else:
+    return None
+  start = datetime.date.fromisoformat(params["enddt"]) + datetime.timedelta(days=1)
+  if start > cutoff:
+    return None
+  return start.isoformat(), cutoff.isoformat()
+
+
+async def _newer_annual_notes(req, params):
+  """One line per company naming the newest annual report filed after the
+  search's end date (see ``_newer_window``); [] when there is none."""
+  window = _newer_window(req, params)
+  if not window:
+    return []
+  look = {
+      "from": "0",
+      "forms": ",".join(_ANNUAL_FORMS),
+      "ciks": params["ciks"],
+      "dateRange": "custom",
+      "startdt": window[0],
+      "enddt": window[1],
+  }
+  try:
+    hits = (await _get_json(_SEARCH_URL, look)).get("hits") or {}
+  except Exception:  # noqa: BLE001 — the note is optional; never fail the search for it
+    return []
+  newest = {}
+  for d in (_document(h) for h in hits.get("hits") or []):
+    if not d["main_document"] or d["form"].upper() not in _ANNUAL_FORMS or not d["filed"]:
+      continue
+    if d["company"] not in newest or d["filed"] > newest[d["company"]]["filed"]:
+      newest[d["company"]] = d
+  notes = []
+  for d in sorted(newest.values(), key=lambda d: d["company"]):
+    period = f" (fiscal period ended {d['period']})" if d["period"] else ""
+    notes.append(
+        f"Note: your end_date {req.end_date} leaves out a newer annual report:"
+        f" {d['company']} — {d['form']} filed {d['filed']}{period} — {d['url']}."
+        " The question may want the latest one."
+    )
+  return notes
+
+
 async def _search(req, ticker_ciks):
   params = _params(req, ticker_ciks)
   hits = (await _get_json(_SEARCH_URL, params)).get("hits") or {}
@@ -322,6 +392,9 @@ async def _handler(req):
         " often enough)."
     )
   markdown = _render(docs, total, exact, offset)
+  newer = await _newer_annual_notes(req, params)
+  if newer:
+    markdown = "\n".join(newer) + "\n\n" + markdown
   if relaxed:
     markdown = (
         "Nothing matched the search as given, so it was relaxed: "
@@ -334,6 +407,7 @@ async def _handler(req):
           "provider": "sec-efts",
           "params": params,
           "relaxed": relaxed,
+          **({"newer_annual_reports": newer} if newer else {}),
           **(
               {"clear_intent_repairs": ['query: free-standing "&" dropped (the search matches nothing with it)']}
               if req.query and _clean_query(req.query.strip()) not in ("", req.query.strip())
