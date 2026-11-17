@@ -31,6 +31,7 @@ from financeharness.runtime.figure_check import (
     known_numbers,
     unmatched_figures,
 )
+from financeharness.runtime.date_check import DATE_CHECK_PROMPT, window_issues
 from financeharness.runtime.config import load_runtime_config
 from financeharness.runtime.context_budget import over_budget
 from financeharness.runtime.dispatch import dispatch_json_args
@@ -381,6 +382,7 @@ class Agent:
     grounding_reviewed = False
     figure_check: dict[str, Any] = {}
     input_check: dict[str, Any] = {}
+    date_check: dict[str, Any] = {}
 
     while True:
       if rounds >= limits.max_rounds:
@@ -473,7 +475,14 @@ class Agent:
         input_check["kept_draft"] = True
       if input_check.get("draft"):
         input_check["done"] = True
-      if figure_check.get("draft") and not input_check and (
+      if date_check.get("draft") and not input_check and (
+          termination != "answer" or not prediction.strip()
+      ):
+        # The reply to the date check came back empty or cut off: the draft
+        # stands.
+        prediction, termination = date_check["draft"], "answer"
+        date_check["kept_draft"] = True
+      if figure_check.get("draft") and not date_check and not input_check and (
           termination != "answer" or not prediction.strip()
       ):
         # The reply to the figure check came back empty or cut off: the
@@ -500,6 +509,24 @@ class Agent:
           messages.append({
               "role": "user",
               "content": FIGURE_CHECK_PROMPT.format(figures=", ".join(unmatched)),
+          })
+          continue
+      # Once per run, after the figure check: when the question asks for
+      # N-calendar-day windows, check each window's end date in the draft
+      # against its own start date (next trading day when the market is
+      # closed) and send back the ones that are off.
+      if termination == "answer" and tool_log and not date_check and not input_check:
+        issues = window_issues(
+            question,
+            prediction,
+            [m.get("content") or "" for m in messages if m.get("role") == "tool"],
+        )
+        date_check = {"issues": issues, "checked": True}
+        if issues:
+          date_check["draft"] = prediction
+          messages.append({
+              "role": "user",
+              "content": DATE_CHECK_PROMPT.format(issues=" ".join(issues)),
           })
           continue
       # Once per run, after the figure check: when the question qualifies its
@@ -534,7 +561,9 @@ class Agent:
       break
 
     pending_draft = (input_check.get("draft") if not input_check.get("done") else None) or (
-        figure_check.get("draft") if not input_check else None
+        date_check.get("draft") if not input_check else None
+    ) or (
+        figure_check.get("draft") if not date_check and not input_check else None
     )
     if termination != "answer" and pending_draft:
       # Out of rounds or time while answering a check: the draft stands.
@@ -561,6 +590,7 @@ class Agent:
         grounding_reviewed=grounding_reviewed,
         figure_check=figure_check,
         input_check=input_check,
+        date_check=date_check,
         emit=emit,
     )
 
@@ -578,6 +608,7 @@ class Agent:
       emit,
       figure_check=None,
       input_check=None,
+      date_check=None,
   ):
     """The single exit point — assemble the trajectory, applying the
 
@@ -598,6 +629,7 @@ class Agent:
         "grounding_reviewed": grounding_reviewed,
         "figure_check": figure_check or {},
         "input_check": {k: v for k, v in (input_check or {}).items() if k != "draft"},
+        "date_check": {k: v for k, v in (date_check or {}).items() if k != "draft"},
         "elapsed_s": elapsed_s,
         "model": self.profile.model,
     }
