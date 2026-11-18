@@ -32,6 +32,12 @@ from financeharness.runtime.figure_check import (
     unmatched_figures,
 )
 from financeharness.runtime.date_check import DATE_CHECK_PROMPT, window_issues
+from financeharness.runtime.origin_lookup import (
+    draft_items,
+    lookup_origins,
+    origin_section,
+    origin_target,
+)
 from financeharness.runtime.config import load_runtime_config
 from financeharness.runtime.context_budget import over_budget
 from financeharness.runtime.dispatch import dispatch_json_args
@@ -353,7 +359,7 @@ class Agent:
     return new
 
   async def _maybe_review_grounding(
-      self, messages, emit, tools=None
+      self, messages, emit, tools=None, extra=""
   ):
     """One backbone pass to ground the draft against the sources already in the
 
@@ -364,7 +370,8 @@ class Agent:
     draft.
     """
     emit("phase", {"label": "grounding"})
-    work = messages + [{"role": "user", "content": GROUNDING_REVIEW_PROMPT}]
+    prompt = GROUNDING_REVIEW_PROMPT + (f"\n\n{extra}" if extra else "")
+    work = messages + [{"role": "user", "content": prompt}]
     draft = messages[-1].get("content") if messages else None
     return await self._redecode(messages, work, draft=draft, tools=tools)
 
@@ -433,6 +440,7 @@ class Agent:
     figure_check: dict[str, Any] = {}
     input_check: dict[str, Any] = {}
     date_check: dict[str, Any] = {}
+    origin_lookup: dict[str, Any] = {}
 
     while True:
       if rounds >= limits.max_rounds:
@@ -601,8 +609,25 @@ class Agent:
           and prediction.strip()
           and tool_log
       ):
+        # When the question asks which items came from a named company, the
+        # harness looks each listed item up in SEC full-text search and adds
+        # which companies' filings mention it to the review.
+        extra = ""
+        target = origin_target(question)
+        if target and not origin_lookup:
+          items = draft_items(prediction, target)
+          origin_lookup = {"target": target, "items": items}
+          if items:
+            emit("phase", {"label": "origin lookup"})
+            try:
+              found = await lookup_origins(items, target)
+            except Exception:  # noqa: BLE001 — optional; never block the review
+              found = []
+            extra = origin_section(found, target)
+            origin_lookup["looked_up"] = len(found)
+            origin_lookup["added"] = bool(extra)
         reviewed = await self._maybe_review_grounding(
-            messages, emit, session_state.visible_schemas(registry)
+            messages, emit, session_state.visible_schemas(registry), extra=extra
         )
         if reviewed is _KEPT_DRAFT:
           reviewed = None
@@ -647,6 +672,7 @@ class Agent:
         figure_check=figure_check,
         input_check=input_check,
         date_check=date_check,
+        origin_lookup=origin_lookup,
         emit=emit,
     )
 
@@ -666,6 +692,7 @@ class Agent:
       figure_check=None,
       input_check=None,
       date_check=None,
+      origin_lookup=None,
   ):
     """The single exit point — assemble the trajectory, applying the
 
@@ -692,6 +719,7 @@ class Agent:
         "figure_check": figure_check or {},
         "input_check": {k: v for k, v in (input_check or {}).items() if k != "draft"},
         "date_check": {k: v for k, v in (date_check or {}).items() if k != "draft"},
+        "origin_lookup": origin_lookup or {},
         "elapsed_s": elapsed_s,
         "model": self.profile.model,
     }
