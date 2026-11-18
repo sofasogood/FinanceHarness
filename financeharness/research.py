@@ -107,5 +107,6 @@ def save_trajectory(traj, path):
   """Write a trajectory to JSON (parents created)."""
   p = Path(path)
   p.parent.mkdir(parents=True, exist_ok=True)
-  p.write_text(json.dumps(traj, indent=2, ensure_ascii=False))
+  # default=str: a value JSON cannot hold (e.g. a complex calc result) must not lose the whole try
+  p.write_text(json.dumps(traj, indent=2, ensure_ascii=False, default=str))
   return p

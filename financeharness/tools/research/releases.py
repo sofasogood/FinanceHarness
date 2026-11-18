@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field, field_validator
 from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSpec
 from financeharness.tools.research import filings
 from financeharness.tools.research.find import find_passages
+from financeharness.tools.research.guidance_table import guidance_table
 from financeharness.tools.research.visit_fetch import filing_documents, http_fetch
 
 _MAX_RELEASES = 10
@@ -316,7 +317,7 @@ def build_releases_spec(cache, *, fetcher = None):
           " period's actual results (a full year's actual figures are in the"
           " year-end release)."
       )
-    used, found, cited = 0, 0, []
+    used, found, cited, tables = 0, 0, [], 0
     for (filed, _), url, text in zip(ordered, pr_urls, texts, strict=True):
       try:
         label = _quarter_label(datetime.date.fromisoformat(filed), periods)
@@ -332,10 +333,11 @@ def build_releases_spec(cache, *, fetcher = None):
       outlook = []
       if any(_GUIDE_TERM.search(t) for t in req.terms):
         sections = _outlook_sections(lines)
-        outlook = [
-            "[outlook section, verbatim]\n" + "\n".join(lines[a:b])
-            for a, b in sections
-        ]
+        for a, b in sections:
+          block = ("[outlook section, verbatim]\n" + "\n".join(lines[a:b]))[:_MAX_OUTLOOK_CHARS]
+          table = guidance_table(lines[a:b])  # every guided range as a row, with its midpoint
+          tables += bool(table)
+          outlook.append(block + ("\n" + table if table else ""))
         skip = {k for a, b in sections for k in range(a, b)}
         lines = [ln for k, ln in enumerate(lines) if k not in skip]
       passages, _ = find_passages("\n".join(lines), req.terms, req.max_passages)
@@ -345,7 +347,6 @@ def build_releases_spec(cache, *, fetcher = None):
       found += 1
       body, size = [], 0
       for block in outlook:
-        block = block[:_MAX_OUTLOOK_CHARS]
         body.append(f"---\n{block}")  # not counted against the passages' budget
       for _, block in passages:
         block = _trim(block)
@@ -366,7 +367,7 @@ def build_releases_spec(cache, *, fetcher = None):
     return ToolResponse(
         markdown="\n".join(parts),
         structured={"releases": [u for u in pr_urls], "citation_indexes": cited},
-        meta={"releases": len(ordered), "with_matches": found},
+        meta={"releases": len(ordered), "with_matches": found, "guidance_tables": tables},
     )
 
   return ToolSpec(
