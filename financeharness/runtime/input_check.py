@@ -19,73 +19,88 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["question_qualifiers", "wants_check", "INPUT_CHECK_PROMPT"]
+__all__ = ["question_qualifiers", "wants_check", "INPUT_CHECK_PROMPT", "input_check_prompt"]
 
-_MAX_QUALIFIERS = 8
+_MAX_QUALIFIERS = 4
 _TAIL_WORDS = 8
 
-# Words that qualify which value of an input the question wants. Each match is
-# quoted back with the words that follow it (up to the clause's end).
+# Only qualifiers that choose between several values the tools commonly offer
+# for the same input trigger the check: an exclusion (a reported total still
+# holds the excluded component), a restatement (a later filing presents the
+# period again on another basis) and a point within a guidance range. Period
+# labels, as-of dates, share bases, "adjusted" and source names are left to the
+# rest of the harness: checking them doubled the follow-up research on
+# questions it never changed, at about a third more GPU work per try.
+_KINDS = {
+    "exclusion": (
+        r"exclud\w*|excl\.|exclusive of|net of|other than|apart from|"
+        r"includ(?:e|es|ing) only|inclusive of",
+        "a reported total that still contains a component the question "
+        "excludes (read the note that breaks it out)",
+    ),
+    "restatement": (
+        r"continuing operations|discontinued operations|restated|"
+        r"as (?:originally )?reported|recast",
+        "an originally reported figure where a later filing or release "
+        "presents the period again on the basis the question names",
+    ),
+    "guidance": (
+        r"midpoint|mid-point|low end|high end",
+        "a single guidance figure where the question wants a point of the "
+        "range (take each range's stated low and high)",
+    ),
+}
 _QUALIFIER = re.compile(
-    r"\b("
-    r"exclud\w*|excl\.|exclusive of|net of|other than|apart from|"
-    r"includ(?:e|es|ing) only|inclusive of|"
-    r"continuing operations|discontinued operations|"
-    r"restated|as (?:originally )?reported|recast|pro forma|"
-    r"adjusted|non-gaap|gaap|"
-    r"diluted|basic|weighted[- ]average|fully diluted|"
-    r"cover page|"
-    r"(?:fiscal )?(?:years?|quarters?|periods?|months?) end(?:ed|ing)|"
-    r"as of|as at|"
-    r"trailing[- ]twelve[- ]months?|ttm|last twelve months|ltm|"
-    r"before tax|after tax|pre-tax|pretax|after-tax|"
-    r"midpoint|low end|high end|"
-    r"undisturbed|unaffected|"
-    r"per share|"
-    r"organic|constant currency|"
-    r"according to|as stated in|as disclosed in|from (?:the|its) (?:10-k|10-q|8-k|annual report|"
-    r"quarterly report|earnings release|press release|proxy)"
-    r")\b",
+    r"\b(?:" + "|".join(f"(?P<{k}>{v[0]})" for k, v in _KINDS.items()) + r")\b",
     re.IGNORECASE,
 )
 _CLAUSE_END = re.compile(r"[.;:?!()\n]|,\s|\band\b|\bthen\b", re.IGNORECASE)
 _NUMBER = re.compile(r"\d")
 
 
-def question_qualifiers(question):
-  """The question's input qualifiers, each quoted with its following words."""
-  out: list[str] = []
+def _matches(question):
+  """(phrase, kind) for each qualifier, quoted with its following words."""
+  out: list[tuple[str, str]] = []
   for m in _QUALIFIER.finditer(question or ""):
+    kind = m.lastgroup
     rest = question[m.end():]
     end = _CLAUSE_END.search(rest)
     tail = rest[: end.start()] if end else rest
     words = tail.split()[:_TAIL_WORDS]
     phrase = " ".join([m.group(0), *words]).strip()
     low = phrase.lower()
-    if any(low in p.lower() for p in out):
+    if any(low in p.lower() for p, _ in out):
       continue  # already quoted as part of a longer qualifier
-    out = [p for p in out if p.lower() not in low]
-    out.append(phrase)
+    out = [(p, k) for p, k in out if p.lower() not in low]
+    out.append((phrase, kind))
     if len(out) >= _MAX_QUALIFIERS:
       break
   return out
 
 
+def question_qualifiers(question):
+  """The question's value-choosing qualifiers, each quoted with its following words."""
+  return [p for p, _ in _matches(question)]
+
+
 def wants_check(question, draft):
   """True when the question qualifies its inputs and the draft states figures."""
-  return bool(question_qualifiers(question)) and bool(_NUMBER.search(draft or ""))
+  return bool(_matches(question)) and bool(_NUMBER.search(draft or ""))
 
 
 INPUT_CHECK_PROMPT = """\
-Before this answer is final, check its inputs against what the question asks \
-for. The question qualifies its inputs: {qualifiers}. For each input figure your \
-answer relies on, state its value, its source (document and period) and how it \
-meets these qualifiers. Common misses: a reported total that still contains a \
-component the question excludes (read the note that breaks it out); an \
-originally reported figure where a later filing restated it (e.g. continuing \
-operations); a fiscal-year label where the question names a period end date; a \
-rounded or balance-sheet figure where the question names a specific source. If \
-two sources gave different values for the same item, say which you used and \
-why. If an input does not meet a qualifier, get the right one with the tools and \
-recompute with `calc`. Then write the complete final answer again (the answer \
-itself, with any corrected figures)."""
+Before this answer is final, confirm each input meets the question's \
+qualifiers: {qualifiers}. Common miss: {misses}. For each affected input, state \
+the value used and its source. Use the tools only for an input that does not \
+meet a qualifier, then recompute with `calc`. Then write the complete final \
+answer again."""
+
+
+def input_check_prompt(question):
+  """The check message for this question's qualifiers."""
+  found = _matches(question)
+  kinds = list(dict.fromkeys(k for _, k in found))
+  return INPUT_CHECK_PROMPT.format(
+      qualifiers="; ".join(f'"{p}"' for p, _ in found),
+      misses="; ".join(_KINDS[k][1] for k in kinds),
+  )

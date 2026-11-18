@@ -22,7 +22,7 @@ from financeharness.providers import provider_for
 from financeharness.runtime import recovery
 from financeharness.runtime.as_of import as_of_note, set_run_question
 from financeharness.runtime.input_check import (
-    INPUT_CHECK_PROMPT,
+    input_check_prompt,
     question_qualifiers,
     wants_check,
 )
@@ -97,6 +97,20 @@ _MAX_THINKING_NUDGES = 2  # nudges after a reasoning-only cutoff, before escalat
 
 
 _KEPT_DRAFT = object()
+
+
+_TOOL_MARKUP = ("<tool_call>", "<function=")
+
+
+def _text_only(response):
+  """The reply's text, or "" when it is (or contains) a tool call: a no-tools
+
+  turn that still tries to call a tool has not written a report.
+  """
+  text = (response.content or "").strip()
+  if getattr(response, "tool_calls", None) or any(m in text for m in _TOOL_MARKUP):
+    return ""
+  return text
 
 
 def _abandons_draft(draft, rewrite):
@@ -276,25 +290,41 @@ class Agent:
           continue
       return response
 
-  async def _final_answer(self, messages):
+  async def _generate_text(self, work, tools):
+    """One no-tools turn over ``work``. The run's tool schemas stay in the
+
+    request (with tool calls turned off) so the prompt renders exactly as the
+    research turns did and the server reuses its cached prefix instead of
+    recomputing the whole conversation; a provider without that option gets a
+    plain tools-free call.
+    """
+    max_tokens = self.config.generation.max_tokens
+    if tools:
+      try:
+        return await self.provider.generate(
+            work, tools=tools, max_tokens=max_tokens, tool_choice="none"
+        )
+      except TypeError:  # a provider whose generate() has no tool_choice
+        pass
+    return await self.provider.generate(work, tools=None, max_tokens=max_tokens)
+
+  async def _final_answer(self, messages, tools=None):
     """One no-tools turn asking for the answer from the research so far."""
     work = messages + [{"role": "user", "content": FINAL_ANSWER_PROMPT}]
     try:
       response = await asyncio.wait_for(
-          self.provider.generate(
-              work, tools=None, max_tokens=self.config.generation.max_tokens
-          ),
+          self._generate_text(work, tools),
           self.config.limits.per_call_timeout_s,
       )
     except Exception:  # noqa: BLE001 — best-effort backstop
       return ""
-    text = (response.content or "").strip()
+    text = _text_only(response)
     if text:
       messages.extend([work[-1], {"role": "assistant", "content": text}])
     return text
 
   async def _redecode(
-      self, messages, work, draft=None
+      self, messages, work, draft=None, tools=None
   ):
     """Re-decode ``work`` in one no-tools backbone pass and, on a non-empty
 
@@ -307,12 +337,10 @@ class Agent:
     the rewrite, so we don't re-stream the body.
     """
     try:
-      response = await self.provider.generate(
-          work, tools=None, max_tokens=self.config.generation.max_tokens
-      )
+      response = await self._generate_text(work, tools)
     except Exception:  # noqa: BLE001 — best-effort; keep the draft
       return None
-    new = response.content.strip()
+    new = _text_only(response)
     if not new:
       return None
     if draft is not None and _abandons_draft(draft, new):
@@ -325,7 +353,7 @@ class Agent:
     return new
 
   async def _maybe_review_grounding(
-      self, messages, emit
+      self, messages, emit, tools=None
   ):
     """One backbone pass to ground the draft against the sources already in the
 
@@ -338,7 +366,7 @@ class Agent:
     emit("phase", {"label": "grounding"})
     work = messages + [{"role": "user", "content": GROUNDING_REVIEW_PROMPT}]
     draft = messages[-1].get("content") if messages else None
-    return await self._redecode(messages, work, draft=draft)
+    return await self._redecode(messages, work, draft=draft, tools=tools)
 
   def _build_run_registry(
       self, session_state, skill_state
@@ -552,8 +580,8 @@ class Agent:
           })
           continue
       # Once per run, after the figure check: when the question qualifies its
-      # inputs (exclusions, basis, period end date, source), ask the model to
-      # show each input meets them, and to fix any that does not.
+      # inputs with an exclusion, a restatement basis or a guidance point, ask
+      # the model to show each input meets them, and to fix any that does not.
       if termination == "answer" and tool_log and not input_check:
         quals = question_qualifiers(question)
         input_check = {"qualifiers": quals}
@@ -561,9 +589,7 @@ class Agent:
           input_check["draft"] = prediction
           messages.append({
               "role": "user",
-              "content": INPUT_CHECK_PROMPT.format(
-                  qualifiers="; ".join(f'"{q}"' for q in quals)
-              ),
+              "content": input_check_prompt(question),
           })
           continue
       # Ground only a report that did research — a no-tool answer (a meta/"what
@@ -575,7 +601,9 @@ class Agent:
           and prediction.strip()
           and tool_log
       ):
-        reviewed = await self._maybe_review_grounding(messages, emit)
+        reviewed = await self._maybe_review_grounding(
+            messages, emit, session_state.visible_schemas(registry)
+        )
         if reviewed is _KEPT_DRAFT:
           reviewed = None
           grounding_review_kept_draft = True
@@ -598,7 +626,9 @@ class Agent:
     if not prediction.strip() and tool_log and termination != "answer":
       # Out of rounds, time or output budget with nothing written: one last
       # no-tools turn for the best answer the research supports.
-      final = await self._final_answer(messages)
+      final = await self._final_answer(
+          messages, session_state.visible_schemas(registry)
+      )
       if final:
         prediction = final
         termination = "answer"
