@@ -265,7 +265,8 @@ def build_releases_spec(cache, *, fetcher = None):
     )
     if start > end:
       raise ToolError("start_date is later than end_date")
-    cik = (await filings._ticker_ciks([req.ticker]))[0].zfill(10)
+    cik, id_note = await filings._ticker_cik(req.ticker, (start.isoformat(), end.isoformat()))
+    cik = cik.zfill(10)
     base = {"ciks": cik, "dateRange": "custom"}
     later_end = min(end + datetime.timedelta(days=_LATER_DAYS), datetime.date.today())
     eight_ks, periodic = await asyncio.gather(
@@ -300,7 +301,8 @@ def build_releases_spec(cache, *, fetcher = None):
     texts = await asyncio.gather(*(_text(u) for u in pr_urls))
 
     parts = [
-        f"{len(ordered)} earnings release(s) from {req.ticker.upper()} filed"
+        (f"{id_note}\n\n" if id_note else "")
+        + f"{len(ordered)} earnings release(s) from {req.ticker.upper()} filed"
         f" {start} to {end}, oldest first"
         + (f" ({dropped} older one(s) not shown — narrow the dates)" if dropped else "")
         + "; passages verbatim:"

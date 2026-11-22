@@ -246,6 +246,11 @@ async def _handler(req):
     }
   else:
     window = {"period": req.period}
+  today = datetime.date.today().isoformat()
+  window_period = (  # the dates asked for, to note which SEC filers reported then
+      req.start_date or end_only or _period_start(req.period, today),
+      req.end_date or today,
+  )
 
   def _sync():
     # auto_adjust=False keeps Close as traded and adds Adj Close; yfinance's
@@ -274,29 +279,30 @@ async def _handler(req):
     return rows
 
   rows = await yf_call(lambda: asyncio.to_thread(_sync))
-  renamed = None
+  repaired = None
   if not rows:
-    # A renamed or re-listed company trades under a new ticker; the price
-    # source knows only the current one. Map the old ticker to its SEC CIK
-    # and retry with the company's current ticker(s).
-    for alt in await _current_tickers(ticker):
+    # "BRK.B" and "NYSE:KHC" are the price source's "BRK-B" and "KHC": the
+    # same US listing in another notation. Only notation is repaired; no other
+    # symbol or company is tried.
+    alt = await _us_notation(ticker)
+    if alt:
       ticker = alt
+      repaired = (
+          f"{req.ticker.upper()} read as {alt} (the price source's notation for"
+          " that US listing)"
+      )
       rows = await yf_call(lambda: asyncio.to_thread(_sync))
-      if rows:
-        renamed = (req.ticker.upper(), alt)
-        break
-  if not rows and not await _has_any_history(yf, req.ticker.upper()):
-    # No history at all, not just none in this window: an acquired company is
-    # delisted and loses its history. Its deal filing states the price before
-    # the announcement.
-    from financeharness.tools.data.equity.deal_price import delisted_note
+  if not rows and not await _has_any_history(yf, ticker):
+    # No bars at all, not just none in this window: report what the symbol is
+    # (an index, a non-US listing, or the SEC filers that used it) as facts.
+    from financeharness.tools.data.equity.deal_price import no_history_note
 
-    note, found = await delisted_note(req.ticker.upper())
+    note, found = await no_history_note(ticker, window_period)
     if not found:
       raise ToolError(note)
     return ToolResponse(
         markdown=note,
-        structured={"ticker": req.ticker.upper(), "bars": [], **found},
+        structured={"ticker": ticker, "bars": [], **found},
         meta={"provider": "sec-edgar"},
     )
   if not rows:
@@ -314,11 +320,12 @@ async def _handler(req):
         **resp.meta,
         "clear_intent_repairs": [f"end_date without start_date read as the {req.period} ending then"],
     }
-  if renamed:
-    resp.markdown = (
-        f"No prices under {renamed[0]}; the same SEC registrant now trades as"
-        f" {renamed[1]}, shown below.\n\n" + resp.markdown
-    )
+  if repaired:
+    resp.markdown = f"{repaired}.\n\n" + resp.markdown
+    resp.meta = {
+        **resp.meta,
+        "clear_intent_repairs": [*resp.meta.get("clear_intent_repairs", []), repaired],
+    }
   return resp
 
 
@@ -335,18 +342,20 @@ async def _has_any_history(yf, ticker):
     return True
 
 
-async def _current_tickers(ticker):
-  """The SEC registrant's current ticker(s) for a possibly old ``ticker``."""
+async def _us_notation(ticker):
+  """The price source's notation for a US listing written another way —
+  "BRK-B" for "BRK.B", "KHC" for "NYSE:KHC" — when the SEC's current ticker
+  list has it; else None."""
   try:
-    from financeharness.tools.research.filings import (
-        _TICKER_CIKS,
-        _ticker_ciks,
-    )
+    from financeharness.tools.research import identity
 
-    cik = (await _ticker_ciks([ticker]))[0]
+    tickers = await identity.current_tickers()
+    sym = identity.classify(ticker, tickers)
   except Exception:  # noqa: BLE001 — best-effort; the caller reports no data
-    return []
-  return [t for t, c in _TICKER_CIKS.items() if c == cik and t != ticker.upper()][:3]
+    return None
+  if sym.kind == "us" and sym.key != ticker.upper() and sym.key in tickers:
+    return sym.key
+  return None
 
 
 SPEC = ToolSpec(

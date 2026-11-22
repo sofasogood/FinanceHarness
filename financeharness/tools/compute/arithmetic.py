@@ -85,11 +85,19 @@ def safe_eval(expression):
   """
   try:
     tree = ast.parse(expression, mode="eval")
-    return _eval(tree.body)
+    result = _eval(tree.body)
   except ToolError:
     raise
   except Exception as exc:  # noqa: BLE001 — parse/arithmetic errors → clean ToolError
     raise ToolError(f"could not evaluate '{expression}': {exc}") from exc
+  if isinstance(result, complex):
+    # a negative base to a fractional power, e.g. (-0.2)**0.5, has no real value
+    raise ToolError(
+        f"'{expression}' has no real-valued result (a negative number raised to"
+        " a fractional power); check the sign of the base, e.g. a growth rate"
+        " over a period with a negative starting or ending value"
+    )
+  return result
 
 
 class CalcRequest(BaseModel):

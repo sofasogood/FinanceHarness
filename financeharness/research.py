@@ -108,5 +108,5 @@ def save_trajectory(traj, path):
   p = Path(path)
   p.parent.mkdir(parents=True, exist_ok=True)
   # default=str: a value JSON cannot hold (e.g. a complex calc result) must not lose the whole try
-  p.write_text(json.dumps(traj, indent=2, ensure_ascii=False, default=str))
+  p.write_text(json.dumps(traj, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
   return p

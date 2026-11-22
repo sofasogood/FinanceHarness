@@ -1,12 +1,17 @@
-"""The pre-announcement price of a company the price source has no history for.
+"""What the SEC's records say about a symbol the price source has no history for.
 
-A company that was acquired is delisted, and the price source drops its whole
-history, so a question about the deal's premium gets no price at all. The
-company's own merger proxy (DEFM14A / PREM14A, DEFM14C) or its response to a
-tender offer (SC 14D9) states the closing price on the last trading day before
-the deal was announced, and the premium the deal price represents over it.
-This finds the newest such filing on EDGAR for the ticker's SEC registrant and
-quotes those statements verbatim, with the filing's URL.
+The price source drops a symbol's whole history when it stops trading, and it
+has none for index or non-US symbols written in another notation. Told only
+"no data", a model guesses why; told a guess ("acquired"), it chases merger
+filings for an index. So this reports facts with their sources and no reason:
+the price source has no data; what the symbol is (an index, a non-US listing,
+or the SEC filers that used it as a ticker, see ``identity.resolve``); and, from
+each filer's EDGAR record, any merger proxy, response to a tender offer or
+deregistration / delisting filing (Forms 15 and 25). When exactly one of those
+filers used the ticker around the dates asked for and its record has a merger
+proxy (DEFM14A / PREM14A, DEFM14C) or a response to a tender offer (SC 14D9),
+that filing is read and its passages on the closing price before the deal was
+announced are quoted verbatim, with its URL.
 """
 
 from __future__ import annotations
@@ -14,7 +19,8 @@ from __future__ import annotations
 import asyncio
 import re
 
-# Newest first within each kind; a definitive proxy before a preliminary one.
+# The filings read for the pre-announcement price; a definitive proxy before a
+# preliminary one, newest first within each kind.
 _DEAL_FORMS = ("DEFM14A", "DEFM14C", "SC 14D9", "PREM14A")
 _TIMEOUT_S = 60.0
 _MAX_PASSAGES = 4
@@ -77,19 +83,16 @@ def _pick(docs):
   return main
 
 
-async def _lookup(ticker):
-  from financeharness.tools.research import filings
+async def _passages(cik, deals):
+  """(doc, passages) from the first of ``deals`` (the record's deal filings,
+  [(filed, form, url)]) whose text states the pre-announcement price; or None."""
   from financeharness.tools.research.visit_fetch import http_fetch
 
-  try:
-    cik = (await filings._ticker_ciks([ticker]))[0]
-  except Exception:  # noqa: BLE001 — not an SEC registrant we can find
-    return None
-  data = await filings._get_json(
-      filings._SEARCH_URL,
-      {"ciks": cik.zfill(10), "forms": ",".join(_DEAL_FORMS)},
-  )
-  docs = [filings._document(h) for h in (data.get("hits") or {}).get("hits") or []]
+  docs = [
+      {"form": form, "filed": filed, "url": url, "main_document": True, "cik": cik}
+      for filed, form, url in deals
+      if form in _DEAL_FORMS and not url.endswith("/")
+  ]
   for doc in _pick(docs)[:2]:
     page = await http_fetch(doc["url"])
     if not page.ok:
@@ -100,33 +103,74 @@ async def _lookup(ticker):
   return None
 
 
-async def delisted_note(ticker):
-  """Markdown for a ticker with no price history: the deal filing's statements of
-  the pre-announcement price when one is found, else where to look. Best effort."""
+async def _facts(symbol, period):
+  """(note, found) — see ``no_history_note``."""
+  from financeharness.tools.research import identity
+
+  head = f"No data for {symbol} in the price source."
+  res = await identity.resolve(symbol, period)
+  kind = res.symbol.kind
+  if kind in ("index", "other", "cik"):
+    return head, None
+  if kind == "non_us":
+    sym = res.symbol
+    text = f"{head} {res.error[0].upper()}{res.error[1:]}"
+    if sym.price_symbol and sym.price_symbol.upper() != symbol.upper():
+      text += f" The price source writes that listing as {sym.price_symbol}."
+    return text, None
+  if not res.candidates:
+    err = res.error.split(" — ")[0]
+    return f"{head} {err[0].upper()}{err[1:]}.", None
+  key = res.symbol.key
+  lines = [head, f"SEC filers for the ticker {key} (sources: the SEC's current ticker"
+           f" list; EDGAR full-text search of reports for 'symbol {key}'; EDGAR"
+           " filing records):"]
+  # A deal filing is read only for the one filer tied to the dates asked for
+  # (see identity._in_window): a 2007 merger proxy says nothing about 2024.
+  window = identity._period_bounds(period) if period else None
+  tied = [
+      c for c in res.candidates
+      if not window or identity._in_window(c, res.candidates, window)
+  ]
+  only_deals = None
+  for c in res.candidates:
+    rec = await identity.record(c.cik)
+    events = identity.deal_and_deregistration(rec) if rec else []
+    line = f"- {c.describe(key)}"
+    if events:
+      line += "; its EDGAR record includes " + "; ".join(
+          f"{form} filed {filed} ({url})" for filed, form, url in events
+      )
+    lines.append(line)
+    if len(tied) == 1 and tied[0] is c:
+      only_deals = (c.cik, events)
+  found = None
+  if only_deals:
+    got = await _passages(*only_deals)
+    if got:
+      doc, passages = got
+      quoted = "\n\n".join(f"> {p}" for p in passages)
+      lines.append(
+          f"\nPassages from its {doc['form']} filed {doc['filed']} ({doc['url']})"
+          " that mention the closing price before the deal's announcement,"
+          " verbatim:\n\n"
+          + quoted
+          + "\n\n`find_in_page` on that URL reads more of it (e.g. 'closing price',"
+          " 'premium')."
+      )
+      found = {"deal_filing": doc, "passages": passages}
+  return "\n".join(lines), found
+
+
+async def no_history_note(symbol, period=None):
+  """Markdown for a symbol with no price history, and the deal filing's
+  passages when one was read (else None). ``period`` is the (start, end) of the
+  dates asked for. Best effort: when EDGAR is down or slow, says only that the
+  price source has no data and the SEC lookup failed."""
   try:
-    found = await asyncio.wait_for(_lookup(ticker), _TIMEOUT_S)
-  except Exception:  # noqa: BLE001 — EDGAR down or slow: fall back to the pointer
-    found = None
-  head = (
-      f"The price source has no history for '{ticker}' at all. A company that"
-      " stops trading after it is acquired loses its price history, so this"
-      " ticker looks delisted (or the ticker is wrong)."
-  )
-  if not found:
+    return await asyncio.wait_for(_facts(symbol, period), _TIMEOUT_S)
+  except Exception as exc:  # noqa: BLE001 — EDGAR down or slow
     return (
-        head + " If it was acquired, its closing price on the last trading day"
-        " before the deal was announced is stated in its merger proxy (form"
-        " DEFM14A), its response to a tender offer (SC 14D9) or the buyer's S-4:"
-        " find them with `sec_filing_search` (the company's name in query, those"
-        " form types). The deal's announcement press release usually states the"
-        " premium over that price too."
+        f"No data for {symbol} in the price source. (The SEC lookup for this"
+        f" symbol failed: {type(exc).__name__}.)"
     ), None
-  doc, passages = found
-  quoted = "\n\n".join(f"> {p}" for p in passages)
-  return (
-      head + f" Its {doc['form']} filed {doc['filed']} ({doc['url']}) states the"
-      " price before the deal was announced; passages verbatim:\n\n"
-      + quoted
-      + "\n\n`find_in_page` on that URL reads more of it (e.g. 'closing price',"
-      " 'premium')."
-  ), {"deal_filing": doc, "passages": passages}

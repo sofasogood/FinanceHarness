@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from financeharness.runtime.as_of import run_question_day_dates
 from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSpec
-from financeharness.tools.research.filings import _get_json, _ticker_ciks
+from financeharness.tools.research.filings import _get_json, _ticker_cik
 
 _FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 _ARCHIVES = "https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/"
@@ -449,8 +449,15 @@ async def _company_facts(cik):
 async def _handler(req):
   t = req.ticker.strip()
   cik = t.upper().removeprefix("CIK").lstrip("0") if t.upper().removeprefix("CIK").isdigit() else None
+  id_note = ""
   if cik is None:
-    cik = (await _ticker_ciks([t]))[0]
+    # Fiscal years' reports are filed from the first year to the year after the last.
+    filed = (
+        (f"{req.start_year}-01-01" if req.start_year else None,
+         f"{req.end_year + 1}-12-31" if req.end_year else None)
+        if req.start_year or req.end_year else None
+    )
+    cik, id_note = await _ticker_cik(t, filed)
   facts = await _company_facts(cik)
   concepts = _concepts(facts)
   offset = _fiscal_offset(facts)
@@ -460,7 +467,10 @@ async def _handler(req):
   period = req.period.lower().strip()
   if period not in ("annual", "quarterly", "all"):
     period = "annual"
-  parts = [f"{facts.get('entityName', req.ticker)} (CIK {cik}) — reported in SEC filings (XBRL):"]
+  parts = [
+      (f"{id_note}\n\n" if id_note else "")
+      + f"{facts.get('entityName', req.ticker)} (CIK {cik}) — reported in SEC filings (XBRL):"
+  ]
   unmatched = []
   shown = 0
   for item in req.items:

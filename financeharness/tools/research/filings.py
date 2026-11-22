@@ -28,7 +28,7 @@ _PAGE_SIZE = 100  # efts returns 100 hits a page; `from` is the offset
 _FIRST_DATE = "2001-01-01"  # full-text search covers filings from 2001
 _TIMEOUT_S = 30.0
 _RETRY_STATUS = frozenset({403, 408, 425, 429, 500, 502, 503, 504})
-_TICKER_CIKS: dict[str, str] = {}  # ticker -> CIK, public and unchanging within a run
+_TICKER_CIKS: dict[str, str] = {}  # the SEC's current list: ticker -> CIK, fetched once a run
 
 _DESCRIPTION = (
     "Search SEC EDGAR filings (10-K, 10-Q, 8-K, DEF 14A, S-1, ...) by text, form"
@@ -97,64 +97,41 @@ def _date(name, value):
     raise ToolError(f"{name} '{value}' is not a YYYY-MM-DD date") from None
 
 
-async def _historical_cik(ticker):
-  """CIK for a ticker missing from the SEC's current list (delisted or renamed),
-  from full-text search: each hit names its company with the ticker(s) it had
-  when it filed, e.g. "TWITTER, INC.  (TWTR)  (CIK 0001418091)"."""
-  import collections
-  import re
+async def _resolve_tickers(tickers, period=None):
+  """CIKs for ``tickers``, and notes naming the filers they resolved to when a
+  ticker is not simply its current holder's (see ``identity.resolve``): a
+  ticker no longer in the SEC's list, or one several filers have used. A
+  non-US listing, an index or an unknown ticker is a tool error that says so."""
+  from financeharness.tools.research import identity
 
-  try:
-    data = await _get_json(
-        _SEARCH_URL, {"q": f'"{ticker}"', "forms": "10-K,10-Q,8-K,20-F,40-F"}
-    )
-  except ToolError:
-    return None
-  tagged, counts = collections.Counter(), collections.Counter()
-  for h in (data.get("hits") or {}).get("hits") or []:
-    for name in h.get("_source", {}).get("display_names") or []:
-      m = re.search(r"\(CIK (\d+)\)", name)
-      if not m:
-        continue
-      cik = str(int(m.group(1)))
-      counts[cik] += 1
-      tickers = re.findall(r"\(([A-Z0-9.,\- ]+)\)\s+\(CIK", name)
-      if tickers and ticker in [t.strip() for t in tickers[0].split(",")]:
-        tagged[cik] += 1
-  if tagged:
-    return tagged.most_common(1)[0][0]
-  total = sum(counts.values())
-  if total and counts.most_common(1)[0][1] / total >= 0.4:
-    return counts.most_common(1)[0][0]
-  return None
-
-
-async def _ticker_ciks(tickers):
-  """CIKs for ``tickers`` from the SEC's ticker list, falling back to full-text
-  search for delisted or renamed tickers; an unknown ticker is a tool error."""
-  if not _TICKER_CIKS:  # the SEC's list, fetched once per process
-    data = await _get_json(_TICKERS_URL, None)
-    _TICKER_CIKS.update({str(r["ticker"]).upper(): str(r["cik_str"]) for r in data.values()})
-  by_ticker = _TICKER_CIKS
-  ciks, unknown = [], []
+  ciks, notes, errors = [], [], []
   for t in tickers:
-    # "NYSE: KHC" and "BRK.B" are common shapes for "KHC" and "BRK-B".
-    key = t.split(":")[-1].strip().upper().replace(".", "-")
-    if key in by_ticker:
-      ciks.append(by_ticker[key])
+    res = await identity.resolve(t, period)
+    if res.error:
+      errors.append(res.error)
       continue
-    cik = await _historical_cik(key)
-    if cik:
-      by_ticker[key] = cik  # remembered for the rest of the run
-      ciks.append(cik)
-    else:
-      unknown.append(t)
-  if unknown:
-    raise ToolError(
-        f"no SEC registrant found for ticker(s) {unknown} — for a delisted or"
-        " renamed company, put its name in query instead"
-    )
-  return ciks
+    ciks += res.ciks
+    if res.note:
+      notes.append(res.note)
+  if errors:
+    raise ToolError("\n".join(errors))
+  return list(dict.fromkeys(ciks)), notes
+
+
+async def _ticker_ciks(tickers, period=None):
+  """CIKs for ``tickers`` (see ``_resolve_tickers``)."""
+  return (await _resolve_tickers(tickers, period))[0]
+
+
+async def _ticker_cik(ticker, period=None):
+  """``(cik, note)`` for one ticker, for tools that read one filer: several
+  filers that may be meant is a tool error listing them (see ``identity.resolve``)."""
+  from financeharness.tools.research import identity
+
+  res = await identity.resolve(ticker, period, single=True)
+  if res.error:
+    raise ToolError(res.error)
+  return res.ciks[0], res.note
 
 
 def _clean_query(q):
@@ -350,11 +327,10 @@ async def _newer_annual_notes(req, params):
       newest[d["company"]] = d
   notes = []
   for d in sorted(newest.values(), key=lambda d: d["company"]):
-    period = f" (fiscal period ended {d['period']})" if d["period"] else ""
+    period = f", covering the period ended {d['period']}" if d["period"] else ""
     notes.append(
-        f"Note: your end_date {req.end_date} leaves out a newer annual report:"
-        f" {d['company']} — {d['form']} filed {d['filed']}{period} — {d['url']}."
-        " The question may want the latest one."
+        f"Note: a later annual report exists (filed after your end_date {req.end_date}):"
+        f" {d['company']}, {d['form']}, filed {d['filed']}{period} — {d['url']}."
     )
   return notes
 
@@ -366,7 +342,14 @@ async def _search(req, ticker_ciks):
 
 
 async def _handler(req):
-  ticker_ciks = await _ticker_ciks(req.tickers) if req.tickers else []
+  ticker_ciks, identity_notes = [], []
+  if req.tickers:
+    period = (
+        (_date("start_date", req.start_date) if req.start_date else None,
+         _date("end_date", req.end_date) if req.end_date else None)
+        if req.start_date or req.end_date else None
+    )
+    ticker_ciks, identity_notes = await _resolve_tickers(req.tickers, period)
   params, hits = await _search(req, ticker_ciks)
   relaxed = []
   if not (hits.get("hits") or []) and req.page == 1:
@@ -390,11 +373,14 @@ async def _handler(req):
         + (f" (also tried: {'; '.join(relaxed)})" if relaxed else "")
         + " — loosen the query, form types, or dates (the company's ticker is"
         " often enough)."
+        + ("\n\n" + "\n\n".join(identity_notes) if identity_notes else "")
     )
   markdown = _render(docs, total, exact, offset)
   newer = await _newer_annual_notes(req, params)
   if newer:
     markdown = "\n".join(newer) + "\n\n" + markdown
+  if identity_notes:
+    markdown = "\n\n".join(identity_notes) + "\n\n" + markdown
   if relaxed:
     markdown = (
         "Nothing matched the search as given, so it was relaxed: "
@@ -408,6 +394,7 @@ async def _handler(req):
           "params": params,
           "relaxed": relaxed,
           **({"newer_annual_reports": newer} if newer else {}),
+          **({"ticker_resolution": identity_notes} if identity_notes else {}),
           **(
               {"clear_intent_repairs": ['query: free-standing "&" dropped (the search matches nothing with it)']}
               if req.query and _clean_query(req.query.strip()) not in ("", req.query.strip())
