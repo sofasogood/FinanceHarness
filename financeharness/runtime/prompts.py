@@ -100,9 +100,12 @@ change is asked.
 announcement or before rumours) − 1. Implied EV = equity value + net debt assumed.
 
 Data rules:
-- A series across years: take each year from the most recent filing or release \
-that reports it — later filings restate earlier years (e.g. after a divestiture, \
-as "continuing operations"); say when a figure was restated.
+- A past period's figure: the filing for that period reports it as first \
+published; a later filing may restate it (e.g. after a divestiture, as \
+"continuing operations"). Use the basis the question names (restated, recast, \
+continuing operations, as originally reported, a named report); if it names \
+none, use the filing for that period, and if a later filing differs, give both \
+with their filings.
 - GAAP figures come from the 10-K / 10-Q; non-GAAP figures and guidance from the \
 earnings release (8-K exhibit 99.1) or the call.
 - Guidance given as a range: use its midpoint unless asked otherwise; compare \

@@ -26,8 +26,9 @@ _TAIL_WORDS = 8
 
 # Only qualifiers that choose between several values the tools commonly offer
 # for the same input trigger the check: an exclusion (a reported total still
-# holds the excluded component), a restatement (a later filing presents the
-# period again on another basis) and a point within a guidance range. Period
+# holds the excluded component), a named basis (the filing for the period and a
+# later one that restates it can differ, either way round), a named location
+# ("as reported on <statement>") and a point within a guidance range. Period
 # labels, as-of dates, share bases, "adjusted" and source names are left to the
 # rest of the harness: checking them doubled the follow-up research on
 # questions it never changed, at about a third more GPU work per try.
@@ -38,11 +39,25 @@ _KINDS = {
         "a reported total that still contains a component the question "
         "excludes (read the note that breaks it out)",
     ),
+    # A first-reported figure is asked for: a later restatement is the miss.
+    "first_reported": (
+        r"as (?:originally|first|initially) (?:reported|published|stated)",
+        "a later filing's restated figure where the question asks for the "
+        "figure as the filing for that period first reported it",
+    ),
+    # A basis is named: either filing can hold it, so name the basis, not a
+    # direction (the filing for the period and a later one may both present it).
     "restatement": (
-        r"continuing operations|discontinued operations|restated|"
-        r"as (?:originally )?reported|recast",
-        "an originally reported figure where a later filing or release "
-        "presents the period again on the basis the question names",
+        r"continuing operations|discontinued operations|restated|recast",
+        "a figure on another basis than the one the question names (the "
+        "filing for the period and a later filing that restates it can "
+        "differ; take it from the one that presents the named basis)",
+    ),
+    # "as reported on/in <statement>" names where the figure sits, not a basis.
+    "location": (
+        r"as reported",
+        "a figure taken from another statement, section or document than "
+        "the one the question names",
     ),
     "guidance": (
         r"midpoint|mid-point|low end|high end",
