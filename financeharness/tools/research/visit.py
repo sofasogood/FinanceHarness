@@ -23,6 +23,7 @@ from financeharness.runtime.tool_events import emit_tool_event, emit_tool_progre
 from financeharness.runtime.tool_registry import ToolError, ToolResponse, ToolSpec
 from financeharness.tools.research.visit_fetch import (
     SEC_DOCUMENTS_HEADING,
+    fetch_notes,
     filing_documents,
     http_fetch,
 )
@@ -163,6 +164,8 @@ def _render(pages):
           f"✗ could not read {p['url']} — {reason}. It's unread, so rely on "
           "another source or note the gap."
       )
+    for note in p.get("fetch_notes") or ():
+      lines.append(note)
     if p.get("documents"):
       # An 8-K's main document is a cover page; its press release is a
       # separate file. Listed even when the reader found the cover empty.
@@ -250,6 +253,7 @@ def build_visit_spec(
             "evidence": reader.get("evidence", ""),
             "documents": filing_documents(text),
             "focused": reader.get("focused", False),
+            "fetch_notes": fetch_notes(text),
         })
       else:
         pages.append({
@@ -260,6 +264,7 @@ def build_visit_spec(
             "error": reader.get("error"),
             "reader_error": reader.get("reader_error"),
             "documents": filing_documents(text),
+            "fetch_notes": fetch_notes(text),
             # The reader may decline a real page because nothing on it fit
             # the goal; that must not be reported as a paywall.
             "readable_chars": (

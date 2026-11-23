@@ -68,14 +68,65 @@ async def _parse(fn, *args):
   )
 
 
-def _extract_pdf(content):
+# pdfplumber keeps each page's layout (table columns) but reads about ten
+# pages a second; a 250-page annual report then ran past _PARSE_TIMEOUT_S and
+# the whole document was lost as "TimeoutError". It now reads with layout for
+# this long, and the remaining pages are read as plain text by pdfium (the
+# renderer pdfplumber already depends on), which takes about a second.
+_PDF_LAYOUT_BUDGET_S = 12.0
+FETCH_NOTE_PREFIX = "(Fetch note: "
+
+
+def _pdfium_pages(content, start):
+  """Plain text of pages ``start``.. via pdfium; None when it cannot read them."""
+  try:
+    import pypdfium2 as pdfium
+
+    doc = pdfium.PdfDocument(content)
+    try:
+      out = []
+      for i in range(start, len(doc)):
+        page = doc[i]
+        textpage = page.get_textpage()
+        out.append(textpage.get_text_range().replace("\r\n", "\n").replace("\r", "\n"))
+        textpage.close()
+        page.close()
+      return out
+    finally:
+      doc.close()
+  except Exception:  # noqa: BLE001 — the layout reader's result stands
+    return None
+
+
+def _extract_pdf(content, layout_budget_s=None):
+  import time
+
   import pdfplumber
 
+  budget = _PDF_LAYOUT_BUDGET_S if layout_budget_s is None else layout_budget_s
+  deadline = time.monotonic() + budget
   parts: list[str] = []
   with pdfplumber.open(io.BytesIO(content)) as pdf:
-    for page in pdf.pages:
+    total = len(pdf.pages)
+    for i, page in enumerate(pdf.pages):
+      if time.monotonic() > deadline:
+        rest = _pdfium_pages(content, i)
+        if rest is not None:
+          parts.append(
+              f"{FETCH_NOTE_PREFIX}long PDF of {total} pages: pages {i + 1}-{total}"
+              " follow as plain text, without table column layout.)"
+          )
+          parts.extend(rest)
+          break
+        deadline = float("inf")
       parts.append(page.extract_text() or "")
+      page.close()
   return "\n".join(parts)
+
+
+def _looks_like_html(content):
+  head = content[:2048].lstrip().lower()
+  return head.startswith(b"<") and (b"<html" in head or b"<!doctype" in head or b"<head" in head)
 
 
 def _strip_sec_envelope(html):
@@ -234,7 +285,17 @@ async def _fetch_once(url, timeout, *, retry=True):
     if resp.status_code in _NOT_FOUND_STATUS:
       return FetchedPage(url=url, text="", ok=False, error=_not_found(url, resp.status_code))
     ctype = resp.headers.get("content-type", "").lower()
-    if "pdf" in ctype or url.lower().endswith(".pdf"):
+    note = ""
+    wants_pdf = "pdf" in ctype or url.lower().endswith(".pdf")
+    if wants_pdf and b"%PDF-" not in resp.content[:1024] and _looks_like_html(resp.content):
+      # A web page (a landing, login or "access denied" page) served at a PDF
+      # address used to go to the PDF parser and fail as "No /Root object".
+      wants_pdf = False
+      note = (
+          f"{FETCH_NOTE_PREFIX}this address returned a web page"
+          f" (content type {ctype.split(';')[0] or 'unknown'}), not a PDF file.)\n"
+      )
+    if wants_pdf:
       text = await _parse(_extract_pdf, resp.content)
     elif _is_sec(url):
       text = await _parse(_filing_text, resp.text, str(resp.url))
@@ -242,10 +303,11 @@ async def _fetch_once(url, timeout, *, retry=True):
       text = await _parse(trafilatura.extract, _strip_sec_envelope(resp.text))
     text = (text or "").strip()
     if not text:
-      return FetchedPage(
-          url=url, text="", ok=False, error="retryable:no extractable content"
-      )
-    return FetchedPage(url=url, text=text, ok=True)
+      error = "retryable:no extractable content"
+      if note:
+        error = "the address returned a web page with no readable text, not a PDF file"
+      return FetchedPage(url=url, text="", ok=False, error=error)
+    return FetchedPage(url=url, text=note + text, ok=True)
   except Exception as exc:  # noqa: BLE001 — surfaced as a failed page, never raised
     again = "" if waited and sec_http.is_timeout(exc) else "retryable:"
     return FetchedPage(
@@ -283,3 +345,12 @@ async def http_fetch(
         url=url, text="", ok=False, error=page.error[len("retryable:") :]
     )
   return page
+
+
+def fetch_notes(text):
+  """The fetch notes in a page's text (a non-PDF answer, a long PDF's plain part)."""
+  return [
+      line.strip()
+      for line in (text or "").splitlines()
+      if line.startswith(FETCH_NOTE_PREFIX)
+  ]
