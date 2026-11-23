@@ -3,11 +3,18 @@
 Every 10-K and 10-Q carries its financial statements as XBRL facts, which the
 SEC serves per company (data.sec.gov/api/xbrl/companyfacts; free, no key).
 Third-party sites that republish these numbers often shift fiscal years onto
-calendar years, and the SEC's own ``fy`` and ``frame`` fields name the filing's
-year rather than the period a value covers (a year ended Jan 31, 2025 that the
-company calls "FY2025" can be tagged fy 2024, frame CY2024). So each value here is
-labeled from its own period end date and length, the way companies name their
-fiscal years, and shown exactly as filed with the filing it came from.
+calendar years, and the SEC's ``fy`` and ``frame`` fields name the filing's
+year rather than the period a value covers (a 10-K's comparative columns carry
+that 10-K's fy). So each value here is labeled by its own period end date and
+length, shown exactly as filed with the filing it came from, and given a fiscal-
+year number only where the company's own annual report for that year states one
+(the fy of the 10-K whose current year it is). Companies name the same end
+dates differently (NVIDIA's year ended Jan 29, 2023 is its fiscal 2023; Home
+Depot's year ended Jan 29, 2023 is its fiscal 2022), so no calendar rule is
+used. A year with no annual report of its own (shown only as a comparative
+column) is numbered by counting whole years from the company's own numbered
+years, and says so. A number out of step with the company's other years (two
+years with one number, a skipped number: XBRL typos happen) is shown as unclear.
 """
 
 from __future__ import annotations
@@ -16,6 +23,7 @@ import ast
 import datetime
 import json
 import re
+from typing import NamedTuple
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -120,7 +128,9 @@ _DESCRIPTION = (
     " cost of revenue, inventory, debt, cash, interest expense, capex, shares,"
     " EPS, and any other tagged line item. Each value is exact as filed and"
     " labeled with the period it covers, end date first (e.g. 'year ended"
-    " 2025-01-31 (company's fiscal 2025)'), and the filing it came from. Prefer it to third-party"
+    " 2025-01-31 (company's fiscal 2025 as tagged in its 10-K filed …)'; the"
+    " year's number only where the company's own annual report gives it), and"
+    " the filing it came from. Prefer it to third-party"
     " sites for a US-listed company's reported numbers. Not here: non-GAAP"
     " measures (Adjusted EBITDA) and guidance — read the filing or press release."
 )
@@ -184,7 +194,11 @@ class ReportedFinancialsRequest(BaseModel):
       "annual", description="'annual' (fiscal years, default), 'quarterly', or 'all'."
   )
   start_year: int | None = Field(
-      None, description="Earliest fiscal year to show (as the company names it, e.g. 2024 for FY2024)."
+      None,
+      description=(
+          "Earliest fiscal year to show (as the company names it, e.g. 2024 for FY2024;"
+          " periods whose number the company does not state are listed as candidates)."
+      ),
   )
   end_year: int | None = Field(
       None, description="Latest fiscal year to show (as the company names it)."
@@ -204,73 +218,208 @@ def _date(s):
   return datetime.date.fromisoformat(s)
 
 
-def _fiscal_offset(facts):
-  """end year − fiscal year for this company's annual periods, from the SEC's
-  ``fy`` field on its 10-Ks; None when that is missing or inconsistent (some
-  filers' fy is erratic)."""
-  import collections
+_ANNUAL_FORMS = frozenset({"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"})
+_INTERIM_FORMS = frozenset({"10-Q", "10-Q/A"})
+# A report's own period ends on its latest date before it was filed; dates a few
+# weeks earlier (a nominal "June 30" beside a 52/53-week "June 28") are the same
+# period. Dates after the filing date are forward-looking, not reported periods.
+_OWN_PERIOD_SLACK = datetime.timedelta(days=45)
+# Where a company's year numbers break step, the numbering most of its latest
+# _RECENT_REPORTS annual reports follow is used, if it covers at least
+# _MIN_MAJORITY_YEARS years and twice as many as any other numbering; otherwise
+# none is. Years numbered out of step with it are shown as unclear.
+_RECENT_REPORTS = 10
+_MIN_MAJORITY_YEARS = 3
+# A year that no annual report covers as its own (before the company's first
+# XBRL 10-K, before it listed) takes its number from that numbering when it ends
+# a whole number of years (within this many days) from a numbered year.
+_WHOLE_YEAR_SLACK_DAYS = 45
+_SAME_YEAR_DAYS = 7  # a year end restated a few days off (nominal vs 52/53-week date)
 
-  own: dict[str, tuple[str, int]] = {}  # accession -> (latest period end, fy)
+
+class _YearLabel(NamedTuple):
+  """The fiscal-year number a company's own report gives one period."""
+
+  fy: int | None  # as the report's XBRL data states it (SEC ``fy``)
+  form: str
+  filed: str
+  start: str | None  # the period's first day (annual periods)
+  in_step: bool  # False when it is out of step with the company's other years
+  by_numbering: str = ""  # set when no report of its own numbers it: "later" or "other"
+
+
+def _own_periods(facts, forms, min_days, max_days):
+  """Each report of ``forms``: (form, filed, fy, own period ends {end: start},
+  every period end it covers {end: start}).
+
+  A report's own period is its current-year (or current-quarter) column: the
+  latest period of ``min_days``..``max_days`` it covers that ended before it was
+  filed. Earlier columns are comparatives repeated from earlier reports."""
+  reports: dict[str, dict] = {}
   for tags in (facts.get("facts") or {}).values():
     for body in tags.values():
       for unit_facts in (body.get("units") or {}).values():
         for f in unit_facts:
-          if f.get("form") not in ("10-K", "20-F", "40-F") or f.get("fp") != "FY":
+          if f.get("form") not in forms or not f.get("start") or not f.get("end"):
             continue
-          if not f.get("fy") or not f.get("end") or not f.get("accn") or not f.get("start"):
+          if not f.get("accn") or not f.get("filed") or f["end"] > f["filed"]:
             continue
-          if not 350 <= (_date(f["end"]) - _date(f["start"])).days <= 380:
-            continue  # only a full fiscal year's own end date
-          cur = own.get(f["accn"])
-          if cur is None or f["end"] > cur[0]:
-            own[f["accn"]] = (f["end"], int(f["fy"]))
-  if not own:
+          if not min_days <= (_date(f["end"]) - _date(f["start"])).days <= max_days:
+            continue
+          r = reports.setdefault(f["accn"], {"form": f["form"], "filed": f["filed"],
+                                             "fy": set(), "ends": {}})
+          if f.get("fy"):
+            r["fy"].add(int(f["fy"]))
+          r["ends"].setdefault(f["end"], f["start"])
+  out = []
+  for r in reports.values():
+    latest = _date(max(r["ends"]))
+    own = {e: s for e, s in r["ends"].items() if _date(e) >= latest - _OWN_PERIOD_SLACK}
+    fy = next(iter(r["fy"])) if len(r["fy"]) == 1 else None
+    out.append((r["form"], r["filed"], fy, own, r["ends"]))
+  return out
+
+
+def _declared(reports):
+  """end date -> (fy, form, filed, start) from the first report whose own period ends then."""
+  first: dict[str, tuple] = {}
+  for form, filed, fy, own, _all in reports:
+    for end, start in own.items():
+      if end not in first or filed < first[end][2]:
+        first[end] = (fy, form, filed, start)
+  return first
+
+
+class _FiscalYears:
+  """The company's own fiscal-year numbers for its periods, from its own reports.
+
+  An annual period's number is the fiscal year (XBRL ``fy``) of the annual report
+  whose own period it is: the 10-K (20-F, 40-F) that first reported it as its
+  current year, not a later report's comparative column. A company's reports
+  should number its years one apart for years a year apart; reports that break
+  that step (two years with one number, a skipped number) are shown as unclear,
+  measured against the numbering most of its recent reports follow (see
+  ``_RECENT_REPORTS``). A full year that only appears as a comparative column
+  (before the company's first XBRL 10-K, or before it was the registrant) is
+  numbered by counting whole years from that numbering, and its label says so.
+  No calendar rule (which year a January year end belongs to) is used."""
+
+  def __init__(self, facts):
+    reports = _own_periods(facts, _ANNUAL_FORMS, 350, 380)
+    annual = _declared(reports)
+    interim = _declared(_own_periods(facts, _INTERIM_FORMS, 80, 380))
+    # every full year an annual report presents, comparative columns included
+    columns: dict[str, str] = {}
+    for _form, _filed, _fy, _own, every in reports:
+      for e, st in every.items():
+        columns.setdefault(e, st)
+    ends = sorted(e for e, v in annual.items() if v[0] is not None)
+    # Each report's numbering, as the number it would give the latest year:
+    # equal for reports that number their years in step.
+    line = {}
+    if ends:
+      ref = _date(ends[-1])
+      for e in ends:
+        line[e] = annual[e][0] - round((_date(e) - ref).days / 365.25)
+    years: dict[int, set] = {}
+    for e in ends[-_RECENT_REPORTS:]:
+      years.setdefault(line[e], set()).add(annual[e][0])
+    sizes = sorted(((len(v), b) for b, v in years.items()), reverse=True) + [(0, None)]
+    if sizes[0][1] is not None and (
+        sizes[1][1] is None
+        or (sizes[0][0] >= _MIN_MAJORITY_YEARS and sizes[0][0] >= 2 * sizes[1][0])):
+      ok = {e for e in ends if line[e] == sizes[0][1]}
+    else:
+      ok = set()
+    # consecutive years whose numbers break step (for the output's note)
+    self.breaks = [(a, b) for a, b in zip(ends, ends[1:]) if line[a] != line[b]]
+    self.annual = {
+        e: _YearLabel(fy, form, filed, start, e in ok)
+        for e, (fy, form, filed, start) in annual.items()
+    }
+    # The number the company's own numbering gives a year ending ``d``: counted
+    # in whole years from its nearest numbered year (None if not a whole number).
+    numbered = sorted(_date(e) for e in ok)
+
+    def by_count(d):
+      if not numbered:
+        return None
+      t = min(numbered, key=lambda x: abs((x - d).days))
+      k = round((d - t).days / 365.25)
+      if abs((d - t).days - k * 365.25) > _WHOLE_YEAR_SLACK_DAYS:
+        return None
+      return annual[t.isoformat()][0] + k
+
+    self._by_count = by_count
+    own_ends = [_date(e) for e in annual]
+    for e, start in columns.items():
+      if e in annual and annual[e][0] is not None:
+        continue  # its own report numbers it (in step or not)
+      d = _date(e)
+      fy = by_count(d)
+      # A full year ending within weeks of a year the company reports as its own
+      # is another cut of that year (a December sub-ledger, a lag): left
+      # unnumbered, unless it is the same year under a date a few days off.
+      near = [t for t in own_ends if abs((t - d).days) <= _WHOLE_YEAR_SLACK_DAYS]
+      if near and not any(
+          abs((t - d).days) <= _SAME_YEAR_DAYS and t.isoformat() in ok
+          and annual[t.isoformat()][0] == fy for t in near):
+        continue
+      if fy is not None:
+        where = "later" if numbered and _date(e) < numbered[0] else "other"
+        self.annual[e] = _YearLabel(fy, "", "", start, True, where)
+    self.interim = {e: v[0] for e, v in interim.items()}
+    self.known_years = frozenset(v.fy for v in self.annual.values() if v.in_step and v.fy)
+    # the company's own fiscal years with a usable number: (first day, last day, fy)
+    self.spans = sorted(
+        (_date(v.start), _date(e), v.fy) for e, v in self.annual.items()
+        if v.in_step and v.fy is not None and v.start
+    )
+
+  def annual_fy(self, end):
+    """The company's own number for the year ending ``end`` (a date), or None."""
+    lab = self.annual.get(end.isoformat())
+    return lab.fy if lab is not None and lab.in_step else None
+
+  def fy_of_date(self, d):
+    """The fiscal year a date falls in, from the company's numbered years; for a
+    date after its latest annual report, the year its interim report states if
+    that is the next number. None when the company's reports do not say."""
+    for start, end, fy in self.spans:
+      if start <= d <= end:
+        return fy
+    if self.spans:
+      _start, last_end, last_fy = self.spans[-1]
+      if last_end < d <= last_end + datetime.timedelta(days=380):
+        if self.interim.get(d.isoformat()) == last_fy + 1:
+          return last_fy + 1
     return None
-  latest_end = _date(max(end for end, _ in own.values()))
-  md = (latest_end.month, latest_end.day)
-  offsets = collections.Counter(
-      _date(end).year - fy for end, fy in own.values() if _date(end).year - fy in (0, 1)
-  )
-  if offsets:
-    off, n = offsets.most_common(1)[0]
-    if n / sum(offsets.values()) >= 0.8 and n >= 2:
-      return off, md, False
-  # The fy field is erratic. Fall back on the usual convention: a year that
-  # always ends on the same date (e.g. a fixed Jan 31) is named for the
-  # year it ends in; a 52/53-week year whose end date moves (common among
-  # retailers) is named for the year it starts in.
-  ends = collections.Counter(end[5:] for end, _ in own.values())
-  top, k = ends.most_common(1)[0]
-  fixed = k / sum(ends.values()) >= 0.8
-  if latest_end.month in (1, 2) and len(own) >= 2:
-    return (0 if fixed else 1), md, True
-  if latest_end.month not in (1, 2):
-    return 0, md, True
-  return None
 
+  def year_words(self, end):
+    """Words for the fiscal year of the annual period ending ``end`` (a date)."""
+    lab = self.annual.get(end.isoformat())
+    if lab is None or lab.fy is None:
+      return "fiscal-year label not stated"
+    if lab.by_numbering:
+      return f"company's fiscal {lab.fy}, by its numbering of {lab.by_numbering} years"
+    form = lab.form.split("/")[0]
+    if lab.in_step:
+      return f"company's fiscal {lab.fy} as tagged in its {form} filed {lab.filed}"
+    other = self._by_count(end)
+    return (
+        f"fiscal-year label unclear: its {form} filed {lab.filed} tags it {lab.fy},"
+        " out of step with the company's other years"
+        + (f" (their numbering would make it {other})" if other is not None else "")
+    )
 
-def _fiscal_year(end, offset):
-  """The fiscal year the date ``end`` falls in, as the company names it, or None
-  if unknown. ``offset`` is (end year − fiscal year, fiscal year end month/day)."""
-  if offset is not None:
-    off, (m, d), _inferred = offset
-    # the first fiscal year end on or after ``end`` (a week's slack for 52/53-week years)
-    fye = datetime.date(end.year, m, min(d, 28))
-    if end > fye + datetime.timedelta(days=7):
-      fye = datetime.date(end.year + 1, m, min(d, 28))
-    return fye.year - off
-  if end.month == 1 or (end.month == 2 and end.day <= 7):
-    return None  # late-Jan/early-Feb year ends are named either way
-  return end.year
-
-
-def _fy_name(end, offset=None):
-  fy = _fiscal_year(end, offset)
-  if fy is not None:
-    if offset is None:
-      return f"company's fiscal {fy}"
-    return f"company's fiscal {fy}" + (" by the usual convention" if offset[2] else "")
-  return f"company's fiscal {end.year} or {end.year - 1}"
+  def end_words(self, end):
+    """Words for a balance-sheet date that ends a numbered fiscal year, or None."""
+    lab = self.annual.get(end.isoformat())
+    if lab is None or lab.fy is None or not lab.in_step:
+      return None
+    if lab.by_numbering:
+      return f"end of company's fiscal {lab.fy}, by its numbering of {lab.by_numbering} years"
+    return f"end of company's fiscal {lab.fy}"
 
 
 _NAMED_MARK = " ◀ period end the question names"
@@ -284,35 +433,55 @@ def _named_ends():
     return set()
 
 
-def _period_label(fact, offset=None):
-  """Words for the period a fact covers, from its own dates."""
+def _period_label(fact, fiscal=None):
+  """Words for the period a fact covers, from its own dates; the fiscal-year
+  number only where the company's own annual report states it."""
   end = _date(fact["end"])
   when = end.isoformat()
   if "start" not in fact:
-    fy = _fiscal_year(end, offset)
-    if offset is not None and fy is not None and _fiscal_year(end + datetime.timedelta(days=15), offset) != fy:
-      return f"as of {when} (end of company's fiscal {fy})", "instant"
+    words = fiscal.end_words(end) if fiscal is not None else None
+    if words is not None:
+      return f"as of {when} ({words})", "instant"
     return f"as of {when}", "instant"
   days = (end - _date(fact["start"])).days + 1
   if 350 <= days <= 380:
-    return f"year ended {when} ({_fy_name(end, offset)}; {days} days)", "annual"
+    words = fiscal.year_words(end) if fiscal is not None else "fiscal-year label not stated"
+    return f"year ended {when} ({words}; {days} days)", "annual"
+  fy = fiscal.fy_of_date(end) if fiscal is not None else None
+  within = f"; in company's fiscal {fy}" if fy is not None else ""
   if 80 <= days <= 100:
-    return f"quarter ended {when} ({days} days)", "quarterly"
+    return f"quarter ended {when} ({days} days{within})", "quarterly"
   if 170 <= days <= 190:
-    return f"six months ended {when}", "ytd"
+    return f"six months ended {when}" + (f" (in company's fiscal {fy})" if fy else ""), "ytd"
   if 260 <= days <= 285:
-    return f"nine months ended {when}", "ytd"
+    return f"nine months ended {when}" + (f" (in company's fiscal {fy})" if fy else ""), "ytd"
   return f"{days} days ended {when}", "other"
 
 
-def _in_years(end, start_year, end_year, offset):
-  """Whether a period ending on ``end`` falls in the requested fiscal years."""
-  fy = _fiscal_year(end, offset)
-  if fy is None:  # unknown naming: accept either reading
-    lo_ok = not start_year or end.year >= start_year
-    hi_ok = not end_year or end.year - 1 <= end_year
-    return lo_ok and hi_ok
-  return (not start_year or fy >= start_year) and (not end_year or fy <= end_year)
+def _in_years(end, kind, start_year, end_year, fiscal):
+  """(in the requested fiscal years, only a candidate) for a period ending ``end``.
+
+  A period is in year N when the company's own reports put it there. When they
+  do not say (no number stated, or numbers out of step), the period is a
+  candidate for each requested year N it could belong to that no period the
+  company does number N already answers: a year ending in calendar year C is
+  named C or C - 1; a quarter or a date in it can fall in a fiscal year named
+  C - 1, C or C + 1. The output says these numbers are not known."""
+  if fiscal is None:
+    fy = None
+  elif kind == "annual":
+    fy = fiscal.annual_fy(end)
+  else:
+    fy = fiscal.fy_of_date(end)
+  if fy is not None:
+    return (not start_year or fy >= start_year) and (not end_year or fy <= end_year), False
+  c = end.year
+  readings = (c - 1, c) if kind == "annual" else (c - 1, c, c + 1)
+  known = fiscal.known_years if fiscal is not None else frozenset()
+  return any(
+      (not start_year or r >= start_year) and (not end_year or r <= end_year) and r not in known
+      for r in readings
+  ), True
 
 
 def _fmt(val, unit):
@@ -387,18 +556,22 @@ def _match(item, concepts):
   return (picked + [c for _s, c in scored])[:_MAX_CONCEPTS_PER_TERM]
 
 
-def _rows(units, period, start_year, end_year, offset=None, named=frozenset()):
+def _rows(units, period, start_year, end_year, fiscal=None, named=frozenset(),
+          candidates=None):
   """Latest-filed value per period, newest first, with any restatement noted.
 
   A period ending on a date the question names is kept whatever the year
-  filter (the company may call that year by another number)."""
+  filter (the company may call that year by another number). Shown periods
+  kept by the year filter only as candidates (their fiscal-year number is not
+  known) are added to ``candidates``."""
   rows = []
+  unsure_ends = set()
   for unit, facts in units.items():
     by_period: dict[tuple, list] = {}
     for f in facts:
       if not f.get("end") or f.get("form", "").upper().startswith(("S-", "8-K")):
         continue
-      label, kind = _period_label(f, offset)
+      label, kind = _period_label(f, fiscal)
       if period == "annual" and kind not in ("annual", "instant"):
         continue
       if period == "quarterly" and kind not in ("quarterly", "instant"):
@@ -408,8 +581,12 @@ def _rows(units, period, start_year, end_year, offset=None, named=frozenset()):
       end = _date(f["end"])
       # a balance sheet's opening value is the previous year's closing one
       lo_year = start_year - 1 if (start_year and kind == "instant") else start_year
-      if end not in named and not _in_years(end, lo_year, end_year, offset):
-        continue
+      if end not in named and (start_year or end_year):
+        keep, unsure = _in_years(end, kind, lo_year, end_year, fiscal)
+        if not keep:
+          continue
+        if unsure:
+          unsure_ends.add(f["end"])
       by_period.setdefault((f.get("start"), f["end"], unit), []).append((label, f))
     for (_s, end, unit_), group in by_period.items():
       group.sort(key=lambda x: x[1].get("filed") or "")
@@ -419,6 +596,8 @@ def _rows(units, period, start_year, end_year, offset=None, named=frozenset()):
   rows.sort(key=lambda r: r[0], reverse=True)
   keep = rows[:_MAX_PERIODS]
   keep += [r for r in rows[_MAX_PERIODS:] if _date(r[0]) in named]
+  if candidates is not None:
+    candidates.update(r[0] for r in keep if r[0] in unsure_ends)
   return [
       (e, lab + _NAMED_MARK if _date(e) in named else lab, f, la, u) for e, lab, f, la, u in keep
   ]
@@ -460,7 +639,7 @@ async def _handler(req):
     cik, id_note = await _ticker_cik(t, filed)
   facts = await _company_facts(cik)
   concepts = _concepts(facts)
-  offset = _fiscal_offset(facts)
+  fiscal = _FiscalYears(facts)
   named = frozenset(_named_ends())
   if not concepts:
     raise ToolError(f"the SEC has no XBRL financial data for {req.ticker}")
@@ -473,11 +652,12 @@ async def _handler(req):
   ]
   unmatched = []
   shown = 0
+  candidates: set[str] = set()
   for item in req.items:
     matched = _match(item, concepts)
     blocks = []
     for tax, tag, label, units in matched:
-      rows = _rows(units, period, req.start_year, req.end_year, offset, named)
+      rows = _rows(units, period, req.start_year, req.end_year, fiscal, named, candidates)
       if rows:
         blocks.append(_render_concept(tax, tag, label, rows, cik))
     if blocks:
@@ -494,12 +674,40 @@ async def _handler(req):
     )
   if not shown:
     raise ToolError("\n".join(parts[1:]).strip())
+  if candidates:
+    years = (f"{req.start_year}" if req.start_year == req.end_year else
+             f"{req.start_year or '…'}–{req.end_year or '…'}")
+    parts.append(
+        f"\nYear filter: the company's own reports do not give a usable fiscal-year"
+        f" number for the periods ending {', '.join(sorted(candidates, reverse=True))},"
+        f" so they are listed as candidates for fiscal {years} (a fiscal year named N"
+        " ends in calendar year N or N+1). Tell them apart by end date; the"
+        " 10-K's own text names its fiscal year."
+    )
   parts.append(
-      "\nEach period is named by its end date; the company's own fiscal-year"
-      " number follows (from its 10-Ks where consistent, else both readings) and"
-      " may differ from the question's name for the year ending on that date. Each value is as first"
+      "\nEach period is named by its end date, then the company's own fiscal-year"
+      " number: as tagged in its annual report for that year (XBRL data), or, for a"
+      " year with no annual report of its own, counted in whole years from the years"
+      " it numbers. That number may differ from the question's name for the year"
+      " ending on that date. Each value is as first"
       " reported in the filing for that period (units as filed, USD unless noted)."
   )
+  if any("fiscal-year label not stated" in p for p in parts):
+    parts.append(
+        "'Fiscal-year label not stated': the company's reports give that period no"
+        " number (not one of its fiscal years, e.g. twelve months to a quarter end,"
+        " or no consistent numbering to count from)."
+    )
+  if fiscal.breaks and any("fiscal-year label unclear" in p for p in parts):
+    steps = "; ".join(
+        f"{fiscal.annual[a].fy} for the year ended {a}, then {fiscal.annual[b].fy} for"
+        f" the year ended {b}" for a, b in fiscal.breaks[-3:]
+    )
+    parts.append(
+        "'Unclear': the fiscal-year numbers in the company's annual reports do not"
+        f" advance by one a year ({steps}); a number that does not fit the numbering"
+        " most of its recent reports use is not used to name the year."
+    )
   return ToolResponse(
       markdown="\n".join(parts),
       structured={"cik": cik, "entity": facts.get("entityName"), "concepts": shown},
