@@ -648,7 +648,9 @@ async def _handler(req):
     period = "annual"
   parts = [
       (f"{id_note}\n\n" if id_note else "")
-      + f"{facts.get('entityName', req.ticker)} (CIK {cik}) — reported in SEC filings (XBRL):"
+      + f"{facts.get('entityName', req.ticker)} (CIK {cik}) — reported in SEC filings (XBRL)."
+      " Every value is a consolidated (company-wide) total: the SEC's XBRL company"
+      " data has no segment, product or geographic breakdowns."
   ]
   unmatched = []
   shown = 0

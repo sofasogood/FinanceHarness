@@ -247,7 +247,7 @@ async def _handler(req):
   else:
     window = {"period": req.period}
   today = datetime.date.today().isoformat()
-  window_period = (  # the dates asked for, to note which SEC filers reported then
+  window_period = (  # the dates asked for, to name the SEC filers that used the ticker then
       req.start_date or end_only or _period_start(req.period, today),
       req.end_date or today,
   )
@@ -295,16 +295,9 @@ async def _handler(req):
   if not rows and not await _has_any_history(yf, ticker):
     # No bars at all, not just none in this window: report what the symbol is
     # (an index, a non-US listing, or the SEC filers that used it) as facts.
-    from financeharness.tools.data.equity.deal_price import no_history_note
+    from financeharness.tools.data.equity.no_history import no_history_note
 
-    note, found = await no_history_note(ticker, window_period)
-    if not found:
-      raise ToolError(note)
-    return ToolResponse(
-        markdown=note,
-        structured={"ticker": ticker, "bars": [], **found},
-        meta={"provider": "sec-edgar"},
-    )
+    raise ToolError(await no_history_note(ticker, window_period))
   if not rows:
     raise ToolError(
         f"no price data for '{ticker}' — check the ticker / period / dates"

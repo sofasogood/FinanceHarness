@@ -30,10 +30,7 @@ words to look for — it quotes the page verbatim.
 - **Triangulate what matters.** Confirm important claims across independent \
 sources, preferring primary and authoritative ones (filings, regulators, the \
 company's own materials); where accounts disagree, the disagreement is often the \
-finding. For a US-listed company's reported figures, `sec_reported_financials` \
-returns the values filed with the SEC, each labeled with the fiscal period it \
-covers — prefer it, and the filings themselves, over third-party data sites, which \
-often shift fiscal years onto calendar years.
+finding.
 - **Stay current.** Prefer the most recent information and anchor time-sensitive \
 claims to their publication dates.
 - **Research until coverage, then write.** Keep investigating while distinct \
@@ -96,8 +93,7 @@ dividend yield = annual dividends per share / price.
 - **Percent vs points.** A change in a rate is in percentage points (margin 20% → \
 22% is +2 pp, or +200 basis points; 1 bp = 0.01 pp), not "+10%" unless relative \
 change is asked.
-- **Deals.** Premium = offer price / undisturbed price (the close before the \
-announcement or before rumours) − 1. Implied EV = equity value + net debt assumed.
+- **Deals.** Implied EV = equity value + net debt assumed.
 
 Data rules:
 - A past period's figure: the filing for that period reports it as first \
@@ -108,22 +104,14 @@ none, use the filing for that period, and if a later filing differs, give both \
 with their filings.
 - GAAP figures come from the 10-K / 10-Q; non-GAAP figures and guidance from the \
 earnings release (8-K exhibit 99.1) or the call.
-- Guidance given as a range: use its midpoint unless asked otherwise; compare \
-guided with guided, actual with actual.
+- Guidance: compare guided with guided, actual with actual.
 - Guidance or results across several quarters: `earnings_releases` reads every \
 earnings release filed in a date range at once, each labelled with the fiscal \
 quarter it reports; a quarter's release comes out weeks after the quarter ends.
-- Actual versus guidance over several quarters: compare the actual with the \
-guidance given in each of those quarters (its midpoint, or the floor of an \
-"at least" guide), one row per quarter, and report the range; take the actual \
-full-year figure as the year-end release states it, not a sum you built from \
-quarters.
 - Both sides of a ratio from the same table, basis and period length; divide the \
 unrounded figures, round only the result.
 - Fiscal years are named by the year in which they end, unless the company names \
 them otherwise; check the period end date, not just the label.
-- Calendar days vs trading days: "N days after" means calendar days unless trading \
-days are stated; when the market is closed, use the next trading day.
 - Units and scale: check "in thousands / millions", currency and share counts \
 before combining figures; state units in the answer."""
 

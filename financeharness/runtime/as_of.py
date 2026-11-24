@@ -1,12 +1,8 @@
-"""The date a question is set at, read from the question itself.
+"""The dates a question names, read from the question itself.
 
-A question that names its own dates ("closing prices on 02/27/2026", "the 8-K
-from July 2025") is set shortly after the latest of them, which can be months
-before the day the agent runs. Told only today's date, the agent reads "most
-recent annual report" or "current guidance" as of today and can pick a later
-filing than the question means. This finds the latest date the question names
-(or, failing that, the latest fiscal year or quarter) so the system prompt can
-say so.
+This finds the latest date the question names ("closing prices on 02/27/2026",
+"the 8-K from July 2025") or, failing that, the latest fiscal year or quarter,
+so the system prompt can state it as a fact. No as-of date is inferred from it.
 """
 
 from __future__ import annotations
@@ -82,33 +78,20 @@ def question_as_of(question):
   return None
 
 
-_REPORTING_LAG = datetime.timedelta(days=90)  # a period's 10-K/10-Q follows within ~3 months
-
-
-def as_of_note(question, today=None):
-  """A system-prompt paragraph placing the question in time, or "" if it names no date."""
+def as_of_note(question):
+  """A system-prompt paragraph stating the latest date (or fiscal period) the
+  question names, or "" if it names none."""
   found = question_as_of(question)
   if not found:
     return ""
-  today = today or datetime.date.today()
   kind, value = found
   if kind == "date":
-    named = f"the latest date it mentions is {value.isoformat()}"
-    approx = value + _REPORTING_LAG
+    named = f"The question names dates up to {value.isoformat()}."
   else:
-    named = f"the latest fiscal period it names is fiscal {value}"
-    approx = datetime.date(value + 1, 4, 30)
-  if approx >= today:
-    return ""
+    named = f"The question names fiscal periods up to fiscal {value}."
   return (
-      f"## The question's date\n\nThis question was written well before today:"
-      f" {named}, so treat it as asked around {approx.isoformat()}. The reports"
-      f" covering the periods it names are what it asks for, including those filed"
-      f" in the months after a period ends (a fiscal year's 10-K, a quarter's 10-Q"
-      f" or earnings release). Filings that cover later periods — a newer annual"
-      f" report, a later quarter, updated guidance — are not; so read 'latest',"
-      f" 'most recent' and 'current' as of {approx.isoformat()}, not today. Use"
-      f" the specific dates and periods the question names exactly."
+      f"## The question's date\n\n{named} Use the specific dates and periods the"
+      " question names exactly."
   )
 
 

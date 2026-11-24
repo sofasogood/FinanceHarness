@@ -423,13 +423,6 @@ async def _filings_between(rec, start, end):
   return [f for f in rec.filings if start <= f[0] <= end]
 
 
-def filing_url(cik, accession, document):
-  folder = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}"
-  if document and not document.endswith(".paper"):
-    return f"{folder}/{document}"
-  return f"{folder}/"
-
-
 async def _same_name_filers(holder):
   """Other filers with the holder's name (legal forms and 'Holdings'/'Group'
   aside) and business address that filed annual or quarterly reports."""
@@ -687,30 +680,3 @@ async def resolve(raw, period=None, single=False):
   lines.append(f"Using {used}: {why}. To use one filer only, give its CIK.")
   res.note = "\n".join(lines)
   return res
-
-
-# Filed by the company itself as a merger's target or party (a tender offer's
-# SC TO-T is left out: the record of a bidder holds its own).
-_DEAL_FORMS = ("DEFM14A", "DEFM14C", "SC 14D9", "PREM14A", "PREM14C")
-_DEREGISTRATION_FORMS = (
-    "15-12B", "15-12G", "15-15D", "15F-12B", "15F-12G", "15F-15D", "25", "25-NSE",
-)
-
-
-def deal_and_deregistration(rec, limit=3):
-  """The record's newest merger-proxy / tender-offer-response filings and its
-  newest deregistration / delisting filings, up to ``limit`` of each (one per
-  form and date: Form 15s come in batches), newest first: [(filed, form, url)]."""
-  kept = []
-  for forms in (_DEAL_FORMS, _DEREGISTRATION_FORMS):
-    rows = sorted(
-        ((filed, form, filing_url(rec.cik, acc, doc))
-         for filed, form, acc, doc in rec.filings if form in forms),
-        reverse=True,
-    )
-    seen = set()
-    for filed, form, url in rows:
-      if (filed, form) not in seen and len(seen) < limit:
-        seen.add((filed, form))
-        kept.append((filed, form, url))
-  return sorted(kept, reverse=True)

@@ -287,25 +287,17 @@ def _newer_window(req, params):
   hidden by the model's own ``end_date``, or None when not to look.
 
   Looks only when the search can return annual reports (no form filter, or one
-  that includes them) and the question does not tie itself to a period: "newer"
-  ends at the question's explicit calendar date if it names one, else today. A
-  question naming a year or fiscal period ("2021-2024", "FY2023") wants that
-  period's reports, so a newer one is no hint there."""
+  that includes them) and the question names no year (no date, year or fiscal
+  period, such as "2025-09-20", "2021-2024" or "FY2023"). "Newer" ends today."""
   if req.page != 1 or not req.end_date or "enddt" not in params or "ciks" not in params:
     return None
   if req.form_types and not any(
       f.strip().upper().split("/")[0] in _ANNUAL_FORMS for f in req.form_types
   ):
     return None
-  found = run_question_as_of()
-  if found is None:
-    if _YEAR.search(run_question() or ""):
-      return None
-    cutoff = datetime.date.today()
-  elif found[0] == "date":
-    cutoff = found[1]
-  else:
+  if run_question_as_of() is not None or _YEAR.search(run_question() or ""):
     return None
+  cutoff = datetime.date.today()
   start = datetime.date.fromisoformat(params["enddt"]) + datetime.timedelta(days=1)
   if start > cutoff:
     return None
