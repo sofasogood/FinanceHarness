@@ -23,6 +23,38 @@
   </a>
 </p>
 
+## This version: the final harness from Finance Autoresearch at Lambda
+
+This fork's `main` is FinanceHarness after two AI coding agents improved it for small open models (November 2026).
+What changed, how it was measured and how it transferred to other models and benchmarks:
+[lambdalabsml.github.io/finance-autoresearch](https://lambdalabsml.github.io/finance-autoresearch/).
+The code measured there is tagged `finance-autoresearch-2026-11-30`; `main` adds only this README section.
+
+Main additions over upstream FinanceHarness: free SEC tools (`sec_filing_search` for EDGAR full-text search,
+`sec_reported_financials` for figures from companies' XBRL data as first reported, `earnings_releases`),
+`find_in_page` for exact quotes from long pages, trimming of very long pages before the page reader, a finance
+reference section in the instructions, and checks on the draft answer before it is returned.
+
+Run it with a local open model, as in the study (Qwen3.5-9B on one GPU):
+
+```bash
+git clone https://github.com/sofasogood/FinanceHarness.git && cd FinanceHarness && uv sync
+
+# serve the model with vLLM (thinking on, Qwen's tool-call and reasoning parsers)
+vllm serve Qwen/Qwen3.5-9B --port 8000 --enable-auto-tool-choice --tool-call-parser qwen3_xml \
+  --reasoning-parser qwen3 --default-chat-template-kwargs '{"enable_thinking": true}'
+
+# the agent and its page reader both use that model
+export FH_QWEN_BASE_URL=http://localhost:8000/v1 FH_QWEN_MODEL=Qwen/Qwen3.5-9B
+export FH_QWEN_READER_BASE_URL=http://localhost:8000/v1 FH_QWEN_READER_MODEL=Qwen/Qwen3.5-9B
+# sec.gov asks every client to identify itself with a name and a contact email
+export FH_SEC_USER_AGENT="Your Name your.email@example.com"
+# optional: a local cache of sec.gov responses and a request rate (the study used 4 per second)
+export FH_SEC_CACHE_DIR=$HOME/.cache/fh-sec FH_SEC_MAX_RPS=4
+
+uv run fh -p "What was Nike's operating margin in fiscal 2024?" --profile qwen
+```
+
 ## Overview
 
 **FinanceHarness is an autonomous financial deep research framework.** Ask a
